@@ -29,6 +29,11 @@ from .interpretation import (
     parse_plan_review,
     parse_request_interpretation,
 )
+from .output import (
+    OutputContractError,
+    _comparison_rows,
+    assemble_decision_output,
+)
 from .provider import LLMClient, LLMError, StructuredResponseError
 from .registry import ToolError, ToolRegistry
 from .runtime import ToolCallRecord, ToolCallingAgent
@@ -135,6 +140,7 @@ class DecisionResult:
     validation_history: tuple[ValidationResult, ...] = ()
     incomplete_agentic_deliverables: tuple[str, ...] = ()
     failure_reason: str | None = None
+    output_row: dict[str, str] | None = None
 
     @property
     def actionable(self) -> bool:
@@ -218,7 +224,31 @@ class DecisionAgent:
             )
         else:
             result = replace(result, response_retries=response_retries)
-        return self._verify_and_repair(bundle, registry, result)
+        verified = self._verify_and_repair(bundle, registry, result)
+        try:
+            output_row = assemble_decision_output(verified, bundle)
+        except OutputContractError as error:
+            self._trace_event(
+                bundle.request.case_id,
+                "output_contract_failed",
+                result_summary={"stage": "per_case_serialization"},
+                error_type=type(error).__name__,
+            )
+            condition = UnresolvedCondition(
+                code="output_contract_failed",
+                detail=str(error),
+                source_ids=(bundle.request.case_id,),
+            )
+            return replace(
+                verified,
+                status="unresolved",
+                failure_reason="output_contract_failed",
+                output_row=None,
+                unresolved_conditions=_deduplicate_conditions(
+                    verified.unresolved_conditions + (condition,)
+                ),
+            )
+        return replace(verified, output_row=output_row)
 
     def _run_once(
         self,
@@ -297,7 +327,17 @@ class DecisionAgent:
             registry,
             (
                 ChatMessage("system", PLAN_REVIEW_SYSTEM_PROMPT),
-                ChatMessage("user", _plan_review_input(bundle, plan, validation)),
+                ChatMessage(
+                   "user",
+                   _plan_review_input(
+                       bundle,
+                       plan,
+                       validation,
+                       constraints,
+                       _creative_ad_ids(interpretation_run.tool_calls),
+                       include_comparisons=bool(interpretation.comparison_requirements),
+                   ),
+                ),
             ),
             response_format={"type": "json_object"},
             allowed_tool_names=frozenset(),
@@ -311,6 +351,12 @@ class DecisionAgent:
             | set(plan_source_ids)
             | {request.case_id, request.campaign_id}
         )
+        available_source_ids.update(
+            source_id
+            for comparison in _comparison_rows(bundle, constraints)
+            for source_id in comparison["source_ids"]
+        )
+        available_source_ids.update(_creative_ad_ids(interpretation_run.tool_calls))
         review = parse_plan_review(
             review_run.structured_response,
             expected_rejected_candidates=frozenset(
@@ -320,6 +366,8 @@ class DecisionAgent:
             ),
             valid_source_ids=frozenset(available_source_ids),
             case_id=request.case_id,
+            bundle=bundle,
+            creative_ad_ids=_creative_ad_ids(interpretation_run.tool_calls),
         )
 
         tool_records = (
@@ -331,6 +379,17 @@ class DecisionAgent:
         unresolved.extend(interpretation.unresolved_conditions)
         unresolved.extend(plan.unresolved_conditions)
         unresolved.extend(review.unresolved_conditions)
+        if _requires_visual_inspection(
+            request.question,
+            interpretation.creative_inspection_requirements,
+        ):
+            unresolved.append(
+                UnresolvedCondition(
+                    code="visual_creative_analysis_unavailable",
+                    detail="The request requires visual inspection; this phase retrieves metadata and video reports but does not analyze image or video pixels.",
+                    source_ids=(request.case_id,),
+                )
+            )
         unresolved.extend(_tool_call_conditions(tool_records, request.case_id))
         unresolved.extend(
             _missing_interpretation_tools(
@@ -500,10 +559,59 @@ class DecisionAgent:
                 attempt=repair_attempts,
             )
 
+        review = result.plan_review
+        fallback_used = result.fallback_used
+        incomplete = list(result.incomplete_agentic_deliverables)
+        if repair_attempts:
+            try:
+                review, fresh_review_calls = self._review_repaired_plan(
+                    bundle,
+                    registry,
+                    plan,
+                    validation,
+                    result,
+                    records,
+                )
+                records.extend(fresh_review_calls)
+                self._trace_event(
+                    request.case_id,
+                    "repaired_plan_review_completed",
+                    result_summary={"completed": review.completed},
+                    source_ids=review.evidence_references,
+                    validation=validation,
+                    attempt=repair_attempts,
+                )
+            except (LLMError, StructuredResponseError, InterpretationError) as error:
+                fallback_used = True
+                if validation.valid:
+                    failure_reason = failure_reason or "repaired_plan_review_failed"
+                review = replace(
+                    review,
+                    summary="The repaired deterministic plan could not be reviewed.",
+                    completed=False,
+                    unresolved_conditions=review.unresolved_conditions
+                    + (
+                        UnresolvedCondition(
+                            code="repaired_plan_review_unavailable",
+                            detail=f"The fresh review failed with {type(error).__name__}; the prior review was not reused.",
+                            source_ids=(request.case_id,),
+                        ),
+                    ),
+                )
+                self._trace_event(
+                    request.case_id,
+                    "repaired_plan_review_failed",
+                    result_summary={"completed": False},
+                    error_type=type(error).__name__,
+                    attempt=repair_attempts,
+                )
+
         unresolved = [
             condition
             for condition in result.unresolved_conditions
             if condition not in result.plan.unresolved_conditions
+            and condition not in result.plan_review.unresolved_conditions
+            and condition.code != "plan_review_observation"
             and not (
                 validation.valid
                 and (
@@ -513,6 +621,16 @@ class DecisionAgent:
             )
         ]
         unresolved.extend(plan.unresolved_conditions)
+        unresolved.extend(review.unresolved_conditions)
+        unresolved.extend(
+            UnresolvedCondition(
+                code="plan_review_observation",
+                detail=detail,
+                source_ids=(request.case_id,),
+                blocking=False,
+            )
+            for detail in review.observations
+        )
         unresolved.extend(
             _tool_call_conditions(
                 tuple(records[len(result.tool_calls) :]),
@@ -592,34 +710,16 @@ class DecisionAgent:
                 )
             )
 
-        fallback_used = result.fallback_used
-        incomplete = list(result.incomplete_agentic_deliverables)
         if any(
             condition.code == "required_evidence_tool_not_called"
             for condition in result.unresolved_conditions
         ):
             fallback_used = True
             incomplete.append("model_required_evidence_tool_selection")
-        review = result.plan_review
         if repair_attempts:
-            fallback_used = True
-            incomplete.append("model_review_of_repaired_plan")
-            review = replace(
-                review,
-                summary=(
-                    "The original review predates the repaired deterministic plan; "
-                    "a new model review was not completed."
-                ),
-                unresolved_conditions=review.unresolved_conditions
-                + (
-                    UnresolvedCondition(
-                        code="repaired_plan_review_unavailable",
-                        detail="The plan changed after model review; the repaired plan has not received a model review.",
-                        source_ids=(request.case_id,),
-                    ),
-                ),
-                completed=False,
-            )
+            if not review.completed:
+                fallback_used = True
+                incomplete.append("model_review_of_repaired_plan")
         if fallback_used:
             unresolved.append(
                 UnresolvedCondition(
@@ -650,6 +750,7 @@ class DecisionAgent:
             for record in records
             for source_id in record.source_ids
         )
+        source_ids.update(review.evidence_references)
         updated = replace(
             result,
             plan=plan,
@@ -684,6 +785,73 @@ class DecisionAgent:
             attempt=repair_attempts,
         )
         return updated
+
+    def _review_repaired_plan(
+        self,
+        bundle: EvidenceBundle,
+        registry: ToolRegistry,
+        plan: DecisionPlan,
+        validation: ValidationResult,
+        previous_result: DecisionResult,
+        records: list[ToolCallRecord],
+    ) -> tuple[PlanReview, tuple[ToolCallRecord, ...]]:
+        constraints = previous_result.interpretation.structured_constraints
+        creative_ad_ids = _creative_ad_ids(records)
+        review_run = self._tool_agent(max_tool_rounds=1).run(
+            bundle.request.case_id,
+            registry,
+            (
+                ChatMessage("system", PLAN_REVIEW_SYSTEM_PROMPT),
+                ChatMessage(
+                    "user",
+                    _plan_review_input(
+                        bundle,
+                        plan,
+                        validation,
+                        constraints,
+                        creative_ad_ids,
+                        include_comparisons=bool(
+                            previous_result.interpretation.comparison_requirements
+                        ),
+                    ),
+                ),
+            ),
+            response_format={"type": "json_object"},
+            allowed_tool_names=frozenset(),
+        )
+        if not isinstance(review_run.structured_response, dict):
+            raise InterpretationError(
+                "The repaired plan received no structured model review."
+            )
+        valid_source_ids = {
+            reference.source_id
+            for reference in previous_result.evidence_references
+        }
+        valid_source_ids.update(_plan_source_ids(plan, constraints))
+        valid_source_ids.update(
+            source_id for record in records for source_id in record.source_ids
+        )
+        valid_source_ids.update(
+            source_id
+            for comparison in _comparison_rows(bundle, constraints)
+            for source_id in comparison["source_ids"]
+        )
+        valid_source_ids.update(
+            (bundle.request.case_id, bundle.request.campaign_id)
+        )
+        review = parse_plan_review(
+            review_run.structured_response,
+            expected_rejected_candidates=frozenset(
+                CandidateKey(candidate.key.ad_id, candidate.key.scope_id)
+                for candidate in plan.candidates
+                if candidate.ad_source == "campaign" and not candidate.can_allocate
+            ),
+            valid_source_ids=frozenset(valid_source_ids),
+            case_id=bundle.request.case_id,
+            bundle=bundle,
+            creative_ad_ids=creative_ad_ids,
+        )
+        return review, review_run.tool_calls
 
     def _fallback_decision(
         self,
@@ -1222,6 +1390,10 @@ def _plan_review_input(
     bundle: EvidenceBundle,
     plan: DecisionPlan,
     validation: ValidationResult,
+    constraints: ConstraintSpec,
+    creative_ad_ids: frozenset[str],
+    *,
+    include_comparisons: bool,
 ) -> str:
     def metric_summary(metric: Metric) -> dict[str, Any]:
         return {
@@ -1249,9 +1421,32 @@ def _plan_review_input(
         for candidate in plan.candidates
         if candidate.ad_source == "campaign" and not candidate.can_allocate
     ]
+    comparisons = (
+        _comparison_rows(bundle, constraints) if include_comparisons else []
+    )
+    creative_metadata = [
+        {
+            "ad_id": ad.ad_id,
+            "ad_copy": ad.ad_copy,
+            "cta": ad.cta,
+            "source_id": ad.ad_id,
+        }
+        for ad in bundle.client.ads
+        if ad.ad_id in creative_ad_ids
+    ]
     review_context = {
         "case_id": bundle.request.case_id,
         "as_of": bundle.request.as_of.isoformat(),
+        "request": {
+            "question": bundle.request.question,
+            "objective": bundle.request.objective,
+            "success_event": bundle.request.success_event,
+            "secondary_metric": bundle.request.secondary_metric,
+            "secondary_operator": bundle.request.secondary_operator,
+            "secondary_limit_pct": str(bundle.request.secondary_limit_pct),
+        },
+        "comparison_evidence": comparisons,
+        "retrieved_creative_text": creative_metadata,
         "plan": {
             "objective": plan.objective,
             "budget_usd": str(plan.budget_usd),
@@ -1296,14 +1491,26 @@ def _plan_review_input(
             "reviewed_rejected_candidates",
             "observations",
             "evidence_references",
+            "experiment_proposals",
+            "creative_recommendations",
         ],
         "instructions": [
             "List every rejected client candidate in reviewed_rejected_candidates using its exact ad_id and scope_id.",
             "Cite only source IDs shown in this plan or returned by a prior tool.",
             "Do not return allocation, budget, or constraint values beyond the supplied plan.",
+            "Describe existing comparisons only as observations; do not claim causation.",
+            "Only propose an experiment if the request asks for one. It must have exactly two arms, one varied element, held-fixed variables, the exact success_event, and the secondary metric with its exact operator and limit as a guardrail. The decision_rule must name both. Include an exact source_quote from the request question and valid source_ids.",
+            "Do not invent experiment costs, fees, or deadlines. The host will add only values parsed from explicit request text.",
+            "Creative recommendations may change retrieved ad copy or CTA only. Cite an exact reference from that text and an exact source_quote from the request. Do not infer visual content; return no visual recommendation.",
+            "Return empty arrays for unsupported or unrequested deliverables.",
         ],
     }
-    return json.dumps(review_context, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(
+        review_context,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
 
 
 def _constraint_summary(constraints: ConstraintSpec) -> dict[str, Any]:
@@ -1405,6 +1612,34 @@ def _evidence_references(
         references[source_id]
         for source_id in sorted(source_ids)
         if source_id in references
+    )
+
+
+def _creative_ad_ids(records: tuple[ToolCallRecord, ...] | list[ToolCallRecord]) -> frozenset[str]:
+    return frozenset(
+        record.arguments["ad_id"]
+        for record in records
+        if record.succeeded
+        and record.name == "get_creative_metadata"
+        and isinstance(record.arguments.get("ad_id"), str)
+    )
+
+
+def _requires_visual_inspection(
+    question: str,
+    requirements: tuple[str, ...],
+) -> bool:
+    text = (question + " " + " ".join(requirements)).casefold()
+    return any(
+        marker in text
+        for marker in (
+            "image",
+            "visual",
+            "frame",
+            "on-screen",
+            "shown in",
+            "what is visible",
+        )
     )
 
 

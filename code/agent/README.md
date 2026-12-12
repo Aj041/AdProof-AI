@@ -53,3 +53,13 @@ of retries. Provider, parsing, tool-limit, or exhausted-retry failures can use
 the deterministic fallback, which is labeled in `DecisionResult.status` and
 retains incomplete agentic deliverables. A failed validator never produces an
 actionable result.
+
+After any allocation repair, the agent requests a fresh review of the revised
+plan; if that review fails, the result is explicitly marked as fallback. A
+validated result includes `output_row`, an eight-column per-case row checked
+against `dataset/output_json.md`. Existing A/B findings are descriptive and
+pool only compatible cutoff-visible reports. Proposed tests cite request text;
+costs and result deadlines are emitted only when explicit terms can be parsed.
+Creative suggestions are limited to retrieved copy and CTA text. Requests that
+require visual inspection remain unresolved rather than receiving invented
+image or video observations.

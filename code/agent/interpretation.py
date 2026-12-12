@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
 from code.engine.constraints import ConstraintSpec
@@ -67,6 +69,33 @@ class PlanReview:
     evidence_references: tuple[str, ...]
     unresolved_conditions: tuple[UnresolvedCondition, ...]
     completed: bool = True
+    experiment_proposals: tuple[ExperimentProposal, ...] = ()
+    creative_recommendations: tuple[CreativeRecommendation, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentProposal:
+    arms: tuple[str, ...]
+    varied: tuple[str, ...]
+    held_fixed: tuple[str, ...]
+    success_metric: str
+    guardrails: tuple[str, ...]
+    decision_rule: str
+    source_quote: str
+    source_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CreativeRecommendation:
+    ad_variant_id: str | None
+    element: str
+    proposed_change: str
+    reference: str | None
+    source_quote: str
+    source_ids: tuple[str, ...]
+
+
+_NUMERIC_CLAIM = re.compile(r"(?<![\w])(\$)?(\d+(?:\.\d+)?)(%)?(?![\w])")
 
 
 _INTERPRETATION_FIELDS = frozenset(
@@ -93,6 +122,8 @@ _PLAN_REVIEW_FIELDS = frozenset(
         "reviewed_rejected_candidates",
         "observations",
         "evidence_references",
+        "experiment_proposals",
+        "creative_recommendations",
     }
 )
 _DETERMINISTIC_FILTERS = frozenset(
@@ -255,6 +286,8 @@ def parse_plan_review(
     expected_rejected_candidates: frozenset[CandidateKey],
     valid_source_ids: frozenset[str],
     case_id: str,
+    bundle: EvidenceBundle | None = None,
+    creative_ad_ids: frozenset[str] = frozenset(),
 ) -> PlanReview:
     data = _object(payload, "plan review")
     unresolved: list[UnresolvedCondition] = []
@@ -317,13 +350,282 @@ def parse_plan_review(
                 source_ids=(case_id,),
             )
         )
+    experiments = (
+        _experiment_proposals(data, bundle, valid_source_ids, unresolved)
+        if bundle is not None
+        else ()
+    )
+    creatives = (
+        _creative_recommendations(
+            data,
+            bundle,
+            valid_source_ids,
+            creative_ad_ids,
+            unresolved,
+        )
+        if bundle is not None
+        else ()
+    )
     return PlanReview(
         summary=_string(data, "summary"),
         reviewed_rejected_candidates=tuple(sorted(reviewed)),
         observations=_strings(data, "observations"),
         evidence_references=references,
         unresolved_conditions=tuple(unresolved),
+        experiment_proposals=experiments,
+        creative_recommendations=creatives,
     )
+
+
+def _experiment_proposals(
+    data: Mapping[str, Any],
+    bundle: EvidenceBundle,
+    valid_source_ids: frozenset[str],
+    unresolved: list[UnresolvedCondition],
+) -> tuple[ExperimentProposal, ...]:
+    raw_proposals = data.get("experiment_proposals", [])
+    if not isinstance(raw_proposals, list):
+        raise InterpretationError("Plan review experiment_proposals must be an array.")
+    proposals: list[ExperimentProposal] = []
+    for raw in raw_proposals:
+        item = _object(raw, "experiment proposal")
+        expected = {
+            "arms",
+            "varied",
+            "held_fixed",
+            "success_metric",
+            "guardrails",
+            "decision_rule",
+            "source_quote",
+            "source_ids",
+        }
+        if set(item) != expected:
+            raise InterpretationError(
+                "Experiment proposals require arms, varied, held_fixed, success_metric, "
+                "guardrails, decision_rule, source_quote, and source_ids."
+            )
+        arms = _strings(item, "arms")
+        varied = _strings(item, "varied")
+        held_fixed = _strings(item, "held_fixed")
+        success_metric = _string(item, "success_metric")
+        guardrails = _strings(item, "guardrails")
+        decision_rule = _string(item, "decision_rule")
+        quote = _string(item, "source_quote")
+        source_ids, invalid_ids = _valid_source_ids(
+            item,
+            "source_ids",
+            valid_source_ids,
+        )
+        grounded = bool(quote) and quote.casefold() in bundle.request.question.casefold()
+        experiment_requested = any(
+            marker in bundle.request.question.casefold()
+            for marker in ("a/b", "experiment", " test ", "test whether")
+        )
+        if (
+            not experiment_requested
+            or len(arms) != 2
+            or len(varied) != 1
+            or not held_fixed
+            or not decision_rule
+            or not grounded
+            or invalid_ids
+            or not _numeric_claims_grounded(
+                (*arms, *varied, *held_fixed, success_metric, *guardrails, decision_rule),
+                (
+                    bundle.request.question,
+                    f"{bundle.request.secondary_limit_pct}%",
+                ),
+            )
+            or bundle.request.success_event.casefold() not in success_metric.casefold()
+            or bundle.request.success_event.casefold() not in decision_rule.casefold()
+            or not any(
+                _guardrail_matches(guardrail, bundle)
+                for guardrail in guardrails
+            )
+            or not _guardrail_matches(decision_rule, bundle)
+        ):
+            unresolved.append(
+                UnresolvedCondition(
+                    code="experiment_proposal_unverified",
+                    detail="A proposed A/B design lacked two controlled arms, the exact success metric and guardrail, or grounded request evidence; it was omitted.",
+                    source_ids=(bundle.request.case_id,),
+                )
+            )
+            continue
+        proposals.append(
+            ExperimentProposal(
+                arms=arms,
+                varied=varied,
+                held_fixed=held_fixed,
+                success_metric=success_metric,
+                guardrails=guardrails,
+                decision_rule=decision_rule,
+                source_quote=quote,
+                source_ids=tuple(sorted(set(source_ids) | {bundle.request.case_id})),
+            )
+        )
+    return tuple(proposals)
+
+
+def _creative_recommendations(
+    data: Mapping[str, Any],
+    bundle: EvidenceBundle,
+    valid_source_ids: frozenset[str],
+    creative_ad_ids: frozenset[str],
+    unresolved: list[UnresolvedCondition],
+) -> tuple[CreativeRecommendation, ...]:
+    raw_recommendations = data.get("creative_recommendations", [])
+    if not isinstance(raw_recommendations, list):
+        raise InterpretationError(
+            "Plan review creative_recommendations must be an array."
+        )
+    ads = {ad.ad_id: ad for ad in bundle.client.ads}
+    recommendations: list[CreativeRecommendation] = []
+    for raw in raw_recommendations:
+        item = _object(raw, "creative recommendation")
+        expected = {
+            "ad_variant_id",
+            "element",
+            "proposed_change",
+            "reference",
+            "source_quote",
+            "source_ids",
+        }
+        if set(item) != expected:
+            raise InterpretationError(
+                "Creative recommendations require ad_variant_id, element, "
+                "proposed_change, reference, source_quote, and source_ids."
+            )
+        raw_ad_id = item["ad_variant_id"]
+        if raw_ad_id is not None and not isinstance(raw_ad_id, str):
+            raise InterpretationError("Creative recommendation ad_variant_id must be a string or null.")
+        ad_id = raw_ad_id
+        element = _string(item, "element")
+        proposed_change = _string(item, "proposed_change")
+        reference = item["reference"]
+        if reference is not None and not isinstance(reference, str):
+            raise InterpretationError("Creative recommendation reference must be a string or null.")
+        quote = _string(item, "source_quote")
+        source_ids, invalid_ids = _valid_source_ids(
+            item,
+            "source_ids",
+            valid_source_ids,
+        )
+        grounded_quote = bool(quote) and quote.casefold() in bundle.request.question.casefold()
+        creative_requested = any(
+            marker in bundle.request.question.casefold()
+            for marker in (
+                "creative",
+                "copy",
+                "cta",
+                "headline",
+                "visual",
+                "video",
+                "rewrite",
+            )
+        )
+        ad = ads.get(ad_id) if ad_id is not None else None
+        reference_text = (reference or "").casefold()
+        text_is_grounded = bool(
+            ad is not None
+            and reference_text
+            and any(
+                reference_text in text.casefold()
+                for text in (ad.ad_copy or "", ad.cta or "")
+            )
+        )
+        creative_source_text = " ".join(
+            text
+            for text in (
+                bundle.request.question,
+                quote,
+                reference or "",
+                ad.ad_copy if ad is not None else "",
+                ad.cta if ad is not None else "",
+            )
+            if text
+        )
+        valid = (
+            creative_requested
+            and element.casefold() in {"copy", "text", "headline", "cta"}
+            and grounded_quote
+            and not invalid_ids
+            and _numeric_claims_grounded(
+                (proposed_change,),
+                (creative_source_text,),
+            )
+            and (
+                ad_id is None
+                and bundle.request.case_id in source_ids
+                or ad_id is not None
+                and ad_id in creative_ad_ids
+                and ad_id in source_ids
+                and text_is_grounded
+            )
+        )
+        if not valid:
+            unresolved.append(
+                UnresolvedCondition(
+                    code="creative_recommendation_unverified",
+                    detail="A creative suggestion lacked a request-grounded, retrieved text reference and was omitted; visual details are not inferred.",
+                    source_ids=(bundle.request.case_id,),
+                )
+            )
+            continue
+        recommendations.append(
+            CreativeRecommendation(
+                ad_variant_id=ad_id,
+                element=element,
+                proposed_change=proposed_change,
+                reference=reference,
+                source_quote=quote,
+                source_ids=tuple(sorted(set(source_ids) | {bundle.request.case_id})),
+            )
+        )
+    return tuple(recommendations)
+
+
+def _numeric_claims_grounded(
+    claims: tuple[str, ...],
+    source_texts: tuple[str, ...],
+) -> bool:
+    allowed = {
+        _numeric_key(match)
+        for source_text in source_texts
+        for match in _NUMERIC_CLAIM.finditer(source_text)
+    }
+    for claim in claims:
+        for match in _NUMERIC_CLAIM.finditer(claim):
+            if _numeric_key(match) not in allowed:
+                return False
+    return True
+
+
+def _numeric_key(match: re.Match[str]) -> tuple[str, Decimal] | None:
+    try:
+        value = Decimal(match.group(2))
+    except InvalidOperation:
+        return None
+    unit = "$" if match.group(1) else "%" if match.group(3) else ""
+    return unit, value
+
+
+def _guardrail_matches(value: str, bundle: EvidenceBundle) -> bool:
+    if (
+        bundle.request.secondary_metric.casefold() not in value.casefold()
+        or bundle.request.secondary_operator not in value
+    ):
+        return False
+    limit = bundle.request.secondary_limit_pct
+    alternatives = {
+        format(limit.normalize(), "f"),
+        format(limit, "f"),
+    }
+    limit_pattern = "|".join(
+        re.escape(value) for value in sorted(alternatives, key=len, reverse=True)
+    )
+    pattern = rf"(?<![\d.])(?:{limit_pattern})(?:\s*%)?(?![\d.])"
+    return re.search(pattern, value) is not None
 
 
 def _candidate_filters(

@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -24,6 +25,12 @@ from code.agent import (
     build_case_tool_registry,
 )
 from code.agent.contracts import ProviderUsage
+from code.agent.interpretation import ExperimentProposal, parse_plan_review
+from code.agent.output import (
+    OutputContractError,
+    assemble_decision_output,
+    validate_output_row,
+)
 from code.engine import BudgetAllocator, CandidateBuilder, ConstraintExtractor
 from code.tools import AgentTools, CampaignRepository
 
@@ -286,6 +293,272 @@ class DecisionAgentTests(unittest.TestCase):
                 reference.source_id
                 in {item.source_id for item in self.bundle.evidence_refs}
                 for reference in result.evidence_references
+            )
+        )
+
+    def test_output_row_matches_contract_and_analyzes_comparison_descriptively(self) -> None:
+        result, _ = self._run()
+
+        self.assertIsNotNone(result.output_row)
+        row = result.output_row
+        self.assertEqual(
+            tuple(row),
+            (
+                "case_id",
+                "allocations_json",
+                "unallocated_budget_usd",
+                "decision_metrics_json",
+                "creative_recommendations_json",
+                "comparisons_json",
+                "evidence_refs_json",
+                "rationale",
+            ),
+        )
+        validate_output_row(row, self.bundle)
+        comparisons = json.loads(row["comparisons_json"])
+        completed = [item for item in comparisons if item["status"] == "analyzed"]
+        self.assertTrue(completed)
+        self.assertIn("no causal effect is asserted", completed[0]["finding"])
+        self.assertEqual(len(completed[0]["arms"]), 2)
+        self.assertEqual(len(completed[0]["varied"]), 1)
+        self.assertIn("attachment changed", completed[0]["varied"][0].casefold())
+        self.assertEqual(
+            json.loads(row["decision_metrics_json"])[0]["primary"]["unit"],
+            "USD",
+        )
+        self.assertTrue(
+            all(
+                item["numerator"] is not None and item["denominator"] is not None
+                for item in completed[0]["secondary_results"]
+            )
+        )
+        invalid_row = dict(row)
+        allocations = json.loads(row["allocations_json"])
+        allocations[0]["ad_variant_id"] = "not-a-client-ad"
+        invalid_row["allocations_json"] = json.dumps(allocations)
+        with self.assertRaises(OutputContractError):
+            validate_output_row(invalid_row, self.bundle)
+
+    def test_output_row_preserves_null_and_measured_zero(self) -> None:
+        result, _ = self._run()
+        row = dict(result.output_row)
+        metrics = json.loads(row["decision_metrics_json"])
+        metrics[0]["primary"]["value"] = 0
+        metrics[0]["primary"]["status"] = "confirmed"
+        metrics[0]["secondary"]["value"] = None
+        metrics[0]["secondary"]["status"] = "unavailable"
+        row["decision_metrics_json"] = json.dumps(metrics, separators=(",", ":"))
+
+        validate_output_row(row, self.bundle)
+        decoded = json.loads(row["decision_metrics_json"], parse_float=Decimal)
+        self.assertEqual(decoded[0]["primary"]["value"], 0)
+        self.assertIsNone(decoded[0]["secondary"]["value"])
+
+    def test_comparison_pools_distinct_deliveries_within_one_arm(self) -> None:
+        result, _ = self._run()
+        comparison = self.bundle.comparisons[0]
+        arm = comparison.arms[0]
+        original_delivery = next(
+            item
+            for item in comparison.client.deliveries
+            if item.delivery_id == arm.delivery_id
+        )
+        duplicate_delivery = replace(
+            original_delivery,
+            delivery_id="delivery_synthetic_arm_repeat",
+        )
+        outcome = next(
+            item
+            for item in reversed(comparison.client.outcomes)
+            if item.report.delivery_id == arm.delivery_id
+        )
+        secondary = next(
+            item
+            for item in reversed(comparison.client.secondary_reports)
+            if item.report.delivery_id == arm.delivery_id
+        )
+        duplicated_partition = replace(
+            comparison.client,
+            deliveries=comparison.client.deliveries + (duplicate_delivery,),
+            outcomes=comparison.client.outcomes
+            + (
+                replace(
+                    outcome,
+                    report=replace(
+                        outcome.report,
+                        report_id="outcome_report_synthetic_arm_repeat",
+                        delivery_id=duplicate_delivery.delivery_id,
+                    ),
+                ),
+            ),
+            secondary_reports=comparison.client.secondary_reports
+            + (
+                replace(
+                    secondary,
+                    report=replace(
+                        secondary.report,
+                        report_id="secondary_report_synthetic_arm_repeat",
+                        delivery_id=duplicate_delivery.delivery_id,
+                    ),
+                ),
+            ),
+        )
+        repeated_arm = replace(arm, delivery_id=duplicate_delivery.delivery_id)
+        updated_comparison = replace(
+            comparison,
+            arms=comparison.arms + (repeated_arm,),
+            client=duplicated_partition,
+        )
+        bundle = replace(
+            self.bundle,
+            comparisons=(updated_comparison, *self.bundle.comparisons[1:]),
+        )
+
+        row = assemble_decision_output(result, bundle)
+        comparison_row = json.loads(row["comparisons_json"])[0]
+        arm_result = next(
+            item
+            for item in comparison_row["primary_results"]
+            if item["arm_id"] == arm.arm_id
+        )
+        self.assertEqual(len(arm_result["delivery_ids"]), 2)
+        self.assertEqual(arm_result["numerator"], original_delivery.spend_usd * 2)
+        self.assertEqual(arm_result["denominator"], outcome.report.count * 2)
+
+    def test_experiment_cost_and_explicit_deadline_are_separate_from_rollout(self) -> None:
+        result, _ = self._run()
+        question = (
+            "Propose a controlled A/B test for "
+            f"{self.request.success_event}: at least $24 of media per arm plus "
+            "a one-time $16 setup fee, with test results by January 31, 2027."
+        )
+        request = replace(self.bundle.request, question=question)
+        bundle = replace(self.bundle, request=request)
+        proposal = ExperimentProposal(
+            arms=("control", "treatment"),
+            varied=("CTA wording",),
+            held_fixed=("audience", "placement", "budget"),
+            success_metric=request.success_event,
+            guardrails=(request.secondary_metric,),
+            decision_rule="Select the treatment only if the success event improves and the guardrail passes.",
+            source_quote=question,
+            source_ids=(request.case_id,),
+        )
+        reviewed = replace(
+            result,
+            plan_review=replace(
+                result.plan_review,
+                experiment_proposals=(proposal,),
+            ),
+        )
+
+        row = assemble_decision_output(reviewed, bundle)
+        experiment = json.loads(row["comparisons_json"])[-1]
+        self.assertEqual(experiment["estimated_cost_usd"], 64)
+        self.assertEqual(experiment["estimated_cost_usd_per_arm"], 24)
+        self.assertEqual(experiment["fees_usd"], 16)
+        self.assertEqual(
+            experiment["available_for_test_usd"],
+            float(result.plan.unallocated_budget_usd),
+        )
+        self.assertFalse(experiment["fits_budget"])
+        self.assertEqual(experiment["test_result_deadline"], "2027-01-31")
+        self.assertIsNone(experiment["fits_deadline"])
+        for wording in (
+            "at $25 of media for each arm",
+            "$25-per-arm minimum",
+        ):
+            request_with_cost = replace(
+                self.bundle.request,
+                question=f"Reserve a controlled experiment {wording}.",
+            )
+            bundle_with_cost = replace(self.bundle, request=request_with_cost)
+            row_with_cost = assemble_decision_output(reviewed, bundle_with_cost)
+            cost_fields = json.loads(row_with_cost["comparisons_json"])[-1]
+            self.assertEqual(cost_fields["estimated_cost_usd_per_arm"], 25)
+            self.assertEqual(cost_fields["estimated_cost_usd"], 50)
+        self.assertGreater(
+            result.plan.budget_usd - result.plan.unallocated_budget_usd,
+            Decimal(0),
+        )
+
+    def test_plan_review_requires_grounded_experiment_and_retrieved_creative_text(self) -> None:
+        question = (
+            f"Test whether the ad CTA can improve {self.request.success_event} "
+            "while protecting the requested secondary metric."
+        )
+        request = replace(self.bundle.request, question=question)
+        bundle = replace(self.bundle, request=request)
+        ad = self.client_ads[0]
+        element, reference = (
+            ("CTA", ad.cta)
+            if ad.cta
+            else ("copy", ad.ad_copy)
+        )
+        self.assertTrue(reference)
+        payload = json.loads(self._responses()[-1].content)
+        payload["experiment_proposals"] = [
+            {
+                "arms": ["control", "treatment"],
+                "varied": ["CTA wording"],
+                "held_fixed": ["audience", "placement"],
+                "success_metric": request.success_event,
+                "guardrails": [
+                    f"{request.secondary_metric} {request.secondary_operator} "
+                    f"{request.secondary_limit_pct}%"
+                ],
+                "decision_rule": (
+                    f"Adopt treatment only if {request.success_event} improves "
+                    f"and {request.secondary_metric} {request.secondary_operator} "
+                    f"{request.secondary_limit_pct}% passes."
+                ),
+                "source_quote": question,
+                "source_ids": [request.case_id],
+            }
+        ]
+        payload["creative_recommendations"] = [
+            {
+                "ad_variant_id": ad.ad_id,
+                "element": element,
+                "proposed_change": "Shorten the retrieved wording and keep the offer clear.",
+                "reference": reference,
+                "source_quote": question,
+                "source_ids": [request.case_id, ad.ad_id],
+            },
+            {
+                "ad_variant_id": ad.ad_id,
+                "element": "image",
+                "proposed_change": "Move the product to the center.",
+                "reference": "centered product",
+                "source_quote": question,
+                "source_ids": [request.case_id, ad.ad_id],
+            },
+        ]
+        valid_source_ids = frozenset(
+            reference.source_id for reference in bundle.evidence_refs
+        ) | {ad.ad_id}
+        constraints = ConstraintExtractor().extract(bundle)
+        candidates = CandidateBuilder().build(bundle, constraints)
+        plan = BudgetAllocator().allocate(bundle, constraints, candidates)
+        reviewed = parse_plan_review(
+            payload,
+            expected_rejected_candidates=frozenset(
+                candidate.key
+                for candidate in plan.candidates
+                if candidate.ad_source == "campaign" and not candidate.can_allocate
+            ),
+            valid_source_ids=valid_source_ids,
+            case_id=request.case_id,
+            bundle=bundle,
+            creative_ad_ids=frozenset({ad.ad_id}),
+        )
+
+        self.assertEqual(len(reviewed.experiment_proposals), 1)
+        self.assertEqual(len(reviewed.creative_recommendations), 1)
+        self.assertTrue(
+            any(
+                condition.code == "creative_recommendation_unverified"
+                for condition in reviewed.unresolved_conditions
             )
         )
 
@@ -574,7 +847,8 @@ class DecisionAgentTests(unittest.TestCase):
 
     def test_validator_guided_repair_refreshes_evidence_and_revalidates(self) -> None:
         good_plan, invalid_plan = self._good_and_invalid_plan()
-        provider = MockProvider(self._responses())
+        responses = self._responses()
+        provider = MockProvider([*responses, responses[-1]])
 
         with patch(
             "code.agent.registry.BudgetAllocator.allocate",
@@ -587,8 +861,9 @@ class DecisionAgentTests(unittest.TestCase):
         self.assertFalse(result.validation_history[0].valid)
         self.assertTrue(result.validation.valid)
         self.assertEqual(result.plan, good_plan)
-        self.assertEqual(result.status, "fallback")
-        self.assertIn(
+        self.assertEqual(result.status, "validated")
+        self.assertTrue(result.plan_review.completed)
+        self.assertNotIn(
             "model_review_of_repaired_plan",
             result.incomplete_agentic_deliverables,
         )
@@ -669,13 +944,15 @@ class DecisionAgentTests(unittest.TestCase):
 
     def test_trace_and_usage_include_format_retry_and_repair(self) -> None:
         good_plan, invalid_plan = self._good_and_invalid_plan()
+        responses = self._responses()
         provider = MockProvider(
             [
                 ChatResponse(
                     "not-json",
                     usage=ProviderUsage(input_tokens=5, output_tokens=2),
                 ),
-                *self._responses(),
+                *responses,
+                responses[-1],
             ]
         )
         with tempfile.TemporaryDirectory() as temp_dir:

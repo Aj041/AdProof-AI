@@ -38,10 +38,18 @@ from .decision_agent import DecisionAgent, DecisionAgentError, DecisionResult
 from .interpretation import (
     CandidateFilter,
     ConstraintProposal,
+    CreativeRecommendation,
+    ExperimentProposal,
     InterpretationError,
     PlanReview,
     RequestInterpretation,
     ValidatedConstraintProposal,
+)
+from .output import (
+    OUTPUT_COLUMNS,
+    OutputContractError,
+    assemble_decision_output,
+    validate_output_row,
 )
 from .trace import TraceWriter, redact_sensitive
 from .usage import TokenTotal, UsageSnapshot, UsageTracker
@@ -54,9 +62,11 @@ __all__ = [
     "ChatResponse",
     "CandidateFilter",
     "ConstraintProposal",
+    "CreativeRecommendation",
     "DecisionAgent",
     "DecisionAgentError",
     "DecisionResult",
+    "ExperimentProposal",
     "InterpretationError",
     "LLMClient",
     "LLMError",
@@ -70,6 +80,8 @@ __all__ = [
     "ProviderTimeoutError",
     "ProviderUnavailableError",
     "ProviderUsage",
+    "OUTPUT_COLUMNS",
+    "OutputContractError",
     "PlanReview",
     "RequestInterpretation",
     "StructuredResponseError",
@@ -87,6 +99,8 @@ __all__ = [
     "UsageTracker",
     "ValidatedConstraintProposal",
     "build_case_tool_registry",
+    "assemble_decision_output",
     "create_llm_client",
     "redact_sensitive",
+    "validate_output_row",
 ]
