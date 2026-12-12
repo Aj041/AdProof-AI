@@ -20,12 +20,12 @@ backoff, and output-token limits are bounded by `ProviderConfig`. Optional
 input/output prices are prices per million tokens; no price is assumed when
 either setting is blank.
 
-Provider usage fields are retained as provider-reported counts. When a provider
-omits counts, the configured estimator uses UTF-8 byte length divided by four
-and labels those counts as estimates. Estimated cost is unavailable unless
-both prices and complete token counts are present. Failed calls without usage
-remain marked unavailable. Cache counters are available to callers, but this
-package does not currently cache model responses.
+Provider usage fields are retained as provider-reported counts. For text-only
+requests, missing token counts may be estimated from UTF-8 byte length divided by
+four. Image payloads are not converted to fabricated token estimates; those
+counts remain unavailable unless the provider reports them. Estimated cost is
+unavailable unless both prices and complete token counts are present. Failed
+calls without usage remain marked unavailable.
 
 `build_case_tool_registry()` binds each tool set to one existing evidence
 bundle. Tool schemas reject extra fields, and handlers restrict IDs to that
@@ -38,10 +38,9 @@ filters cannot remove eligible candidates. Allocation results and validation
 are taken only from deterministic tools.
 
 The concise system prompts live in `code/prompts/decision_agent.py`. Campaign
-briefs, ad copy, and retrieved content are treated as untrusted data. No hidden
-reasoning is recorded. Traces are opt-in through `TraceWriter` and redact
-credential-like keys and strings. Creative metadata and video-segment reports
-can be retrieved, but this phase does not perform multimodal analysis.
+briefs, ad copy, retrieved content, and image content are treated as untrusted
+data. No hidden reasoning is recorded. Traces are opt-in through `TraceWriter`
+and redact credential-like keys and strings.
 
 `DecisionAgent` independently revalidates the deterministic plan and permits at
 most two validation-guided recomputations by default (configurable from zero to
@@ -60,6 +59,14 @@ validated result includes `output_row`, an eight-column per-case row checked
 against `dataset/output_json.md`. Existing A/B findings are descriptive and
 pool only compatible cutoff-visible reports. Proposed tests cite request text;
 costs and result deadlines are emitted only when explicit terms can be parsed.
-Creative suggestions are limited to retrieved copy and CTA text. Requests that
-require visual inspection remain unresolved rather than receiving invented
-image or video observations.
+
+Phase 4 uses the existing plan-review call for conditional multimodal review.
+Media is accessed only when the request explicitly asks for creative or visual
+inspection; merely mentioning a video does not trigger it. Still images are sent
+as OpenAI-compatible image inputs; videos are sampled only at cutoff-visible
+segment timestamps and decoded with `imageio-ffmpeg`. Asset observations are
+cached in memory by provider, model, content digest, and timestamp. Requested
+visual assets without grounded observations leave the decision unresolved. The
+deterministic reversal engine changes one hypothetical assumption at a time and
+re-runs the allocator. Counterfactual findings remain separate from confirmed
+evidence, the submitted plan, and its validation.

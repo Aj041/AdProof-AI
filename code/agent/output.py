@@ -14,6 +14,7 @@ from code.engine.contracts import CandidateKey, Metric, MetricStatus
 from code.engine.metrics import MetricsEngine
 from code.models import ComparisonEvidence, EvidenceBundle, EvidenceReference
 
+from .creative import format_video_timestamp
 from .interpretation import ExperimentProposal
 
 if TYPE_CHECKING:
@@ -122,6 +123,7 @@ def assemble_decision_output(
         experiment_rows,
         review,
         result.unresolved_conditions,
+        result.reversal_findings,
     )
     row = {
         "case_id": result.case_id,
@@ -294,7 +296,17 @@ def validate_output_row(row: dict[str, str], bundle: EvidenceBundle) -> None:
             raise OutputContractError("Creative recommendation reference must be text or null.")
         if ad_id is None and bundle.request.case_id not in cited_ids:
             raise OutputContractError("A new creative idea must cite the request.")
-        if ad_id is not None:
+        if item["element"] == "visual":
+            reference = item["reference"]
+            if (
+                ad_id is None
+                or not isinstance(reference, str)
+                or reference not in _visual_reference_labels(bundle, ad_id)
+            ):
+                raise OutputContractError(
+                    "Visual creative recommendation does not reference a supplied asset or cutoff-visible frame."
+                )
+        elif ad_id is not None:
             ad = next(ad for ad in bundle.client.ads if ad.ad_id == ad_id)
             reference = item["reference"]
             if not isinstance(reference, str) or not any(
@@ -1007,7 +1019,22 @@ def _evidence_rows(
     for recommendation in review.creative_recommendations:
         cite(
             recommendation.source_ids,
-            "Supports a text-only creative recommendation.",
+            "Supports a grounded text or observed-asset creative recommendation.",
+        )
+    for finding in result.reversal_findings:
+        cite(
+            finding.source_ids,
+            f"Supports hypothetical sensitivity scenario {finding.scenario}; it is not confirmed evidence.",
+        )
+    for observation in review.creative_observations:
+        cite(
+            observation.source_ids,
+            f"Visual observation for {observation.ad_variant_id} at {observation.reference_label}: {observation.observation}",
+        )
+    for hypothesis in review.creative_hypotheses:
+        cite(
+            hypothesis.source_ids,
+            f"Hypothesis for {hypothesis.ad_variant_id} at {hypothesis.reference_label}: {hypothesis.hypothesis}",
         )
     for proposal in review.experiment_proposals:
         cite(
@@ -1067,6 +1094,53 @@ def _known_bundle_sources(
     return known
 
 
+def _visual_reference_labels(
+    bundle: EvidenceBundle,
+    ad_id: str,
+) -> frozenset[str]:
+    ad = next(
+        (item for item in bundle.client.ads if item.ad_id == ad_id),
+        None,
+    )
+    if ad is None:
+        return frozenset()
+    media_paths = tuple(
+        item.strip().replace("\\", "/")
+        for item in ad.media_path.splitlines()
+        if item.strip()
+    )
+    labels = {
+        path
+        for path in media_paths
+        if path.casefold().endswith((".jpg", ".jpeg", ".png", ".webp"))
+    }
+    video_paths = tuple(
+        path
+        for path in media_paths
+        if path.casefold().endswith((".mp4", ".mov", ".webm"))
+    )
+    if len(video_paths) == 1:
+        delivery_ids = {
+            delivery.delivery_id
+            for delivery in bundle.client.deliveries
+            if delivery.ad_id == ad_id
+        }
+        for segment in bundle.client.video_segments:
+            if (
+                segment.delivery_id in delivery_ids
+                and segment.reported_on <= bundle.request.as_of
+                and segment.segment_start_ms >= 0
+                and segment.segment_end_ms >= segment.segment_start_ms
+            ):
+                timestamp_ms = (
+                    segment.segment_start_ms + segment.segment_end_ms
+                ) // 2
+                labels.add(
+                    f"{video_paths[0]} @ {format_video_timestamp(timestamp_ms)}"
+                )
+    return frozenset(labels)
+
+
 def _grounded_rationale(
     bundle: EvidenceBundle,
     plan: Any,
@@ -1075,6 +1149,7 @@ def _grounded_rationale(
     experiments: list[dict[str, Any]],
     review: Any,
     unresolved: tuple[Any, ...],
+    reversal_findings: tuple[Any, ...] = (),
 ) -> str:
     request = bundle.request
     spent = plan.budget_usd - plan.unallocated_budget_usd
@@ -1166,8 +1241,49 @@ def _grounded_rationale(
         )
     if review.creative_recommendations:
         parts.append(
-            f"{len(review.creative_recommendations)} text-only creative recommendation(s) "
-            "are grounded in retrieved ad copy or CTA metadata."
+            f"{len(review.creative_recommendations)} creative recommendation(s) "
+            "are grounded in retrieved ad copy, CTA metadata, or observed assets."
+        )
+    if review.creative_observations:
+        parts.append(
+            "Visual observations: "
+            + "; ".join(
+                f"{item.reference_label} ({', '.join(item.source_ids)}): {item.observation}"
+                for item in review.creative_observations
+            )
+            + "."
+        )
+    if review.creative_hypotheses:
+        parts.append(
+            "Creative hypotheses, not confirmed effects: "
+            + "; ".join(
+                f"{item.reference_label}: {item.hypothesis}"
+                for item in review.creative_hypotheses
+            )
+            + "."
+        )
+    for finding in reversal_findings:
+        if finding.decision_changed is None:
+            parts.append(
+                f"Hypothetical sensitivity {finding.scenario} is unavailable: {finding.assumption}"
+            )
+            continue
+        after = (
+            "; ".join(
+                f"{item.ad_variant_id}/{item.scope_id} ${_money_text(item.allocation_usd)}"
+                for item in finding.after
+            )
+            or "no placements"
+        )
+        change = (
+            "changes"
+            if finding.decision_changed
+            else "does not change"
+        )
+        parts.append(
+            f"Hypothetical sensitivity {finding.scenario} {change} the deterministic allocation: "
+            f"{finding.assumption} Counterfactual placements: {after}. "
+            "This scenario is separate from confirmed evidence and the submitted plan."
         )
     if any(item.get("cost_unresolved") for item in experiments):
         parts.append(

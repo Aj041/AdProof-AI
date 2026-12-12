@@ -35,6 +35,14 @@ from .runtime import (
     ToolLoopLimitError,
 )
 from .decision_agent import DecisionAgent, DecisionAgentError, DecisionResult
+from .creative import (
+    CachedVisualObservation,
+    CreativeObservationCache,
+    PreparedCreativeInputs,
+    VisualAssetInput,
+    VisualHypothesis,
+    VisualObservation,
+)
 from .interpretation import (
     CandidateFilter,
     ConstraintProposal,
@@ -61,8 +69,10 @@ __all__ = [
     "ChatRequest",
     "ChatResponse",
     "CandidateFilter",
+    "CachedVisualObservation",
     "ConstraintProposal",
     "CreativeRecommendation",
+    "CreativeObservationCache",
     "DecisionAgent",
     "DecisionAgentError",
     "DecisionResult",
@@ -80,6 +90,7 @@ __all__ = [
     "ProviderTimeoutError",
     "ProviderUnavailableError",
     "ProviderUsage",
+    "PreparedCreativeInputs",
     "OUTPUT_COLUMNS",
     "OutputContractError",
     "PlanReview",
@@ -98,6 +109,9 @@ __all__ = [
     "UsageSnapshot",
     "UsageTracker",
     "ValidatedConstraintProposal",
+    "VisualAssetInput",
+    "VisualHypothesis",
+    "VisualObservation",
     "build_case_tool_registry",
     "assemble_decision_output",
     "create_llm_client",

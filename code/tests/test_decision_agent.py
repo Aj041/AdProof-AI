@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from code.agent import (
     ChatResponse,
+    ChatMessage,
     DecisionAgent,
     LLMClient,
     MockProvider,
@@ -25,6 +26,13 @@ from code.agent import (
     build_case_tool_registry,
 )
 from code.agent.contracts import ProviderUsage
+from code.agent.creative import (
+    CreativeObservationCache,
+    VisualObservation,
+    multimodal_content,
+    prepare_creative_inputs,
+    remember_visual_observations,
+)
 from code.agent.interpretation import ExperimentProposal, parse_plan_review
 from code.agent.output import (
     OutputContractError,
@@ -32,6 +40,10 @@ from code.agent.output import (
     validate_output_row,
 )
 from code.engine import BudgetAllocator, CandidateBuilder, ConstraintExtractor
+from code.engine import DecisionReversalEngine
+from code.engine.contracts import MetricStatus
+from code.agent.creative import format_video_timestamp
+from code.agent.decision_agent import _requires_visual_inspection
 from code.tools import AgentTools, CampaignRepository
 
 
@@ -140,11 +152,13 @@ class DecisionAgentTests(unittest.TestCase):
     ) -> list[ChatResponse]:
         first_ad = self.client_ads[0]
         first_scope = self.eligible_scopes[0]
+        visual_calls, visual_observations = self._mock_visual_review_data()
         calls = [
             _tool_response(
                 *(
                     malicious_calls
                     + (
+                        *visual_calls,
                         _call("brief", "get_campaign_brief"),
                         _call("scopes", "get_eligible_scopes"),
                     )
@@ -178,7 +192,7 @@ class DecisionAgentTests(unittest.TestCase):
                 usage=ProviderUsage(input_tokens=30, output_tokens=20),
             ),
         ]
-        review_payload = review or {
+        review_payload = dict(review) if review is not None else {
             "summary": "Reviewed the deterministic allocation and its rejected candidates.",
             "reviewed_rejected_candidates": self._rejected_candidates(),
             "observations": [],
@@ -187,6 +201,8 @@ class DecisionAgentTests(unittest.TestCase):
                 *(scope.scope_id for scope in self.eligible_scopes[:1]),
             ],
         }
+        if visual_observations and "creative_observations" not in review_payload:
+            review_payload["creative_observations"] = visual_observations
         calls.append(
             ChatResponse(
                 json.dumps(review_payload),
@@ -194,6 +210,96 @@ class DecisionAgentTests(unittest.TestCase):
             )
         )
         return calls
+
+    def _mock_visual_review_data(
+        self,
+    ) -> tuple[tuple[ToolCall, ...], list[dict[str, Any]]]:
+        if not _requires_visual_inspection(self.request.question):
+            return (), []
+        constraints = ConstraintExtractor().extract(self.bundle)
+        plan = BudgetAllocator().allocate(
+            self.bundle,
+            constraints,
+            CandidateBuilder().build(self.bundle, constraints),
+        )
+        ads = {ad.ad_id: ad for ad in self.bundle.client.ads}
+        allocated_media_ads = tuple(
+            sorted(
+                {
+                    item.ad_id
+                    for item in plan.allocations
+                    if item.ad_id in ads and ads[item.ad_id].media_path
+                }
+            )
+        )
+        if not allocated_media_ads:
+            return (), []
+
+        calls = tuple(
+            _call(f"creative-{ad_id}", "get_creative_metadata", {"ad_id": ad_id})
+            for ad_id in allocated_media_ads
+        )
+        deliveries = {
+            item.delivery_id: item.ad_id for item in self.bundle.client.deliveries
+        }
+        observations: list[dict[str, Any]] = []
+        for ad_id in allocated_media_ads:
+            ad = ads[ad_id]
+            media_paths = tuple(
+                value.strip().replace("\\", "/")
+                for value in ad.media_path.splitlines()
+                if value.strip()
+            )
+            for reference in media_paths:
+                suffix = Path(reference).suffix.casefold()
+                if suffix in {".jpg", ".jpeg", ".png", ".webp"}:
+                    observations.append(
+                        {
+                            "ad_variant_id": ad_id,
+                            "asset_reference": reference,
+                            "timestamp": None,
+                            "observation": "Mock observation for the supplied still image.",
+                            "source_ids": [ad_id],
+                        }
+                    )
+                elif suffix in {".mp4", ".mov", ".webm"}:
+                    delivery_ids = {
+                        delivery_id
+                        for delivery_id, delivery_ad_id in deliveries.items()
+                        if delivery_ad_id == ad_id
+                    }
+                    segments = sorted(
+                        (
+                            segment
+                            for segment in self.bundle.client.video_segments
+                            if segment.delivery_id in delivery_ids
+                            and segment.reported_on <= self.request.as_of
+                            and segment.segment_start_ms >= 0
+                            and segment.segment_end_ms >= segment.segment_start_ms
+                        ),
+                        key=lambda item: (
+                            -(item.playbacks_at_start - item.playbacks_at_end),
+                            item.segment_start_ms,
+                            item.segment_report_id,
+                        ),
+                    )
+                    for segment in segments[:4]:
+                        timestamp = format_video_timestamp(
+                            (segment.segment_start_ms + segment.segment_end_ms) // 2
+                        )
+                        observations.append(
+                            {
+                                "ad_variant_id": ad_id,
+                                "asset_reference": reference,
+                                "timestamp": timestamp,
+                                "observation": "Mock observation for the supplied timestamped frame.",
+                                "source_ids": [
+                                    ad_id,
+                                    segment.segment_report_id,
+                                ],
+                            }
+                        )
+        return calls, observations
 
     def _run(
         self,
@@ -294,6 +400,280 @@ class DecisionAgentTests(unittest.TestCase):
                 in {item.source_id for item in self.bundle.evidence_refs}
                 for reference in result.evidence_references
             )
+        )
+
+    def test_visual_inspection_requires_an_explicit_request(self) -> None:
+        self.assertFalse(
+            _requires_visual_inspection(
+                "The video is on the booking list and the text ad is under review."
+            )
+        )
+        self.assertTrue(
+            _requires_visual_inspection("Review the video creative.")
+        )
+        self.assertFalse(_requires_visual_inspection("Allocate the budget."))
+
+    def test_visual_review_is_grounded_multimodal_and_cached(self) -> None:
+        visual_question = (
+            "Inspect the supplied video creative and suggest one change for the "
+            "opening-shot test with a timestamp."
+        )
+        visual_bundle = replace(
+            self.bundle,
+            request=replace(self.request, question=visual_question),
+        )
+        visual_calls, visual_observations = self._mock_visual_review_data()
+        self.assertTrue(visual_calls)
+        self.assertTrue(visual_observations)
+        first_observation = visual_observations[0]
+        review = {
+            "summary": "Mock review of the supplied timestamped video frames.",
+            "reviewed_rejected_candidates": self._rejected_candidates(),
+            "observations": [],
+            "evidence_references": [
+                self.request.campaign_id,
+                self.eligible_scopes[0].scope_id,
+                first_observation["ad_variant_id"],
+            ],
+            "creative_observations": visual_observations,
+            "creative_recommendations": [
+                {
+                    "ad_variant_id": first_observation["ad_variant_id"],
+                    "element": "visual",
+                    "proposed_change": "Keep the brand mark in the opening shot.",
+                    "reference": (
+                        f"{first_observation['asset_reference']} @ "
+                        f"{first_observation['timestamp']}"
+                    ),
+                    "source_quote": "opening-shot test with a timestamp",
+                    "source_ids": first_observation["source_ids"],
+                }
+            ],
+        }
+        responses = self._responses(
+            interpretation=self._interpretation(
+                creative_inspection_requirements=["Inspect supplied video frames"]
+            ),
+            review=review,
+        )
+        provider = MockProvider(responses + responses)
+        tracker = UsageTracker()
+        client = LLMClient(provider, _config(), tracker)
+        agent = DecisionAgent(client)
+
+        first_result = agent.run(visual_bundle, self.registry)
+
+        self.assertTrue(first_result.actionable, first_result.unresolved_conditions)
+        self.assertEqual(
+            len(first_result.plan_review.creative_observations),
+            len(visual_observations),
+        )
+        first_review_content = provider.requests[-1].messages[-1].content
+        self.assertIsInstance(first_review_content, list)
+        self.assertEqual(
+            sum(item.get("type") == "image_url" for item in first_review_content),
+            len(visual_observations),
+        )
+        self.assertIn(
+            first_observation["timestamp"],
+            first_result.plan_review.creative_recommendations[0].reference,
+        )
+
+        second_result = agent.run(visual_bundle, self.registry)
+
+        self.assertTrue(second_result.actionable, second_result.unresolved_conditions)
+        self.assertIsInstance(provider.requests[-1].messages[-1].content, str)
+        usage = tracker.snapshot(self.request.case_id)
+        self.assertEqual(usage.cache_misses, len(visual_observations))
+        self.assertEqual(usage.cache_hits, len(visual_observations))
+
+    def test_multimodal_input_tokens_are_not_estimated(self) -> None:
+        provider = MockProvider([ChatResponse("mock response")])
+        tracker = UsageTracker()
+        client = LLMClient(provider, _config(), tracker)
+
+        client.complete(
+            self.request.case_id,
+            [
+                ChatMessage(
+                    "user",
+                    [
+                        {"type": "text", "text": "Inspect this supplied image."},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": "data:image/jpeg;base64,AA==",
+                                "detail": "low",
+                            },
+                        },
+                    ],
+                )
+            ],
+        )
+
+        usage = tracker.snapshot(self.request.case_id)
+        self.assertEqual(usage.input_tokens.unavailable_calls, 1)
+        self.assertEqual(usage.input_tokens.estimated, 0)
+        self.assertEqual(usage.output_tokens.estimated_calls, 1)
+
+    def test_supplied_still_image_is_encoded_and_cacheable(self) -> None:
+        image_request = next(
+            item
+            for item in self.repository.get_sample_requests()
+            if item.campaign_id == "campaign_06"
+        )
+        bundle = self.tools.build_evidence_bundle(image_request.case_id, "sample")
+        metadata = self.tools.get_creative_metadata("ad_28")
+        cache = CreativeObservationCache()
+        tracker = UsageTracker()
+        prepared = prepare_creative_inputs(
+            (metadata,),
+            bundle,
+            provider="mock",
+            model="mock-vision",
+            cache=cache,
+            usage_tracker=tracker,
+        )
+
+        self.assertEqual(len(prepared.assets), 1)
+        asset = prepared.assets[0]
+        self.assertEqual(
+            asset.asset_reference,
+            "media/att/bring-your-phone-still-1448495016928983.jpg",
+        )
+        self.assertIsNone(asset.timestamp)
+        content = multimodal_content("Inspect the supplied image.", prepared)
+        self.assertEqual(
+            sum(item.get("type") == "image_url" for item in content),
+            1,
+        )
+        remember_visual_observations(
+            prepared,
+            (
+                VisualObservation(
+                    asset.ad_variant_id,
+                    asset.asset_reference,
+                    asset.timestamp,
+                    "Mock observation for the supplied still image.",
+                    asset.source_ids,
+                ),
+            ),
+            provider="mock",
+            model="mock-vision",
+            cache=cache,
+        )
+
+        cached = prepare_creative_inputs(
+            (metadata,),
+            bundle,
+            provider="mock",
+            model="mock-vision",
+            cache=cache,
+            usage_tracker=tracker,
+        )
+
+        self.assertFalse(cached.assets)
+        self.assertEqual(len(cached.cached_observations), 1)
+        usage = tracker.snapshot(image_request.case_id)
+        self.assertEqual((usage.cache_misses, usage.cache_hits), (1, 1))
+
+    def test_requested_reversal_scenarios_are_isolated_and_deterministic(self) -> None:
+        question = (
+            "What if the secondary threshold is breached, the spending cap falls, "
+            "or fulfillment capacity is reduced?"
+        )
+        bundle = replace(
+            self.bundle,
+            request=replace(self.request, question=question),
+        )
+        constraints = ConstraintExtractor().extract(self.bundle)
+        candidates = CandidateBuilder().build(self.bundle, constraints)
+        plan = BudgetAllocator().allocate(self.bundle, constraints, candidates)
+
+        analysis = DecisionReversalEngine().analyze(bundle, constraints, plan)
+
+        scenarios = {finding.scenario for finding in analysis.findings}
+        self.assertIn("secondary_threshold_breached", scenarios)
+        self.assertTrue(
+            scenarios.intersection(
+                {"candidate_spending_cap_reduced", "shared_spending_cap_reduced"}
+            )
+        )
+        self.assertIn("fulfillment_capacity_reduced", scenarios)
+        self.assertTrue(
+            all("hypothetically" in finding.assumption for finding in analysis.findings)
+        )
+
+    def test_decision_agent_emits_hypothetical_reversal_in_output(self) -> None:
+        question = (
+            self.request.question
+            + " What if fulfillment capacity is reduced?"
+        )
+        bundle = replace(
+            self.bundle,
+            request=replace(self.request, question=question),
+        )
+        provider = MockProvider(self._responses())
+        agent = DecisionAgent(
+            LLMClient(provider, _config(), UsageTracker())
+        )
+
+        result = agent.run(bundle, self.registry)
+
+        self.assertTrue(result.reversal_findings)
+        self.assertIsNotNone(result.output_row)
+        self.assertIn(
+            "Hypothetical sensitivity fulfillment_capacity_reduced",
+            result.output_row["rationale"],
+        )
+
+    def test_pending_outcome_confirmation_can_reverse_the_plan(self) -> None:
+        bundle = replace(
+            self.bundle,
+            request=replace(
+                self.request,
+                question="What if the pending outcomes are confirmed?",
+            ),
+        )
+        constraints = ConstraintExtractor().extract(self.bundle)
+        candidates = CandidateBuilder().build(self.bundle, constraints)
+        target = next(
+            candidate
+            for candidate in candidates
+            if candidate.key.ad_id == "ad_12"
+            and candidate.key.scope_id == "scope_110"
+        )
+        pending_outcomes = replace(
+            target.metrics.qualifying_outcomes,
+            status=MetricStatus.PENDING,
+        )
+        pending_candidate = replace(
+            target,
+            metrics=replace(
+                target.metrics,
+                qualifying_outcomes=pending_outcomes,
+            ),
+            can_allocate=False,
+            reasons=("qualifying_outcome_pending",),
+        )
+        scenario_candidates = tuple(
+            pending_candidate if item.key == target.key else item
+            for item in candidates
+        )
+        baseline = BudgetAllocator().allocate(
+            bundle,
+            constraints,
+            scenario_candidates,
+        )
+
+        analysis = DecisionReversalEngine().analyze(bundle, constraints, baseline)
+
+        self.assertEqual(len(analysis.findings), 1)
+        self.assertEqual(analysis.findings[0].scenario, "pending_outcomes_confirmed")
+        self.assertTrue(analysis.findings[0].decision_changed)
+        self.assertNotEqual(
+            analysis.findings[0].before,
+            analysis.findings[0].after,
         )
 
     def test_output_row_matches_contract_and_analyzes_comparison_descriptively(self) -> None:

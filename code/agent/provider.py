@@ -366,8 +366,18 @@ class LLMClient:
         self,
         request: ChatRequest,
         response: ChatResponse,
-    ) -> tuple[int, int]:
-        input_text = json.dumps(_request_payload(request), ensure_ascii=False)
+    ) -> tuple[int | None, int]:
+        input_estimate = None
+        if not any(
+            isinstance(message.content, list)
+            and any(
+                isinstance(item, dict) and item.get("type") == "image_url"
+                for item in message.content
+            )
+            for message in request.messages
+        ):
+            input_text = json.dumps(_request_payload(request), ensure_ascii=False)
+            input_estimate = _estimate_token_count(input_text)
         output_text = response.content or ""
         if response.tool_calls:
             output_text += json.dumps(
@@ -380,7 +390,7 @@ class LLMClient:
                 ],
                 ensure_ascii=False,
             )
-        return _estimate_token_count(input_text), _estimate_token_count(output_text)
+        return input_estimate, _estimate_token_count(output_text)
 
 
 def _request_payload(request: ChatRequest) -> dict[str, Any]:

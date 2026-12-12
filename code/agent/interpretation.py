@@ -11,6 +11,12 @@ from code.engine.constraints import ConstraintSpec
 from code.engine.contracts import CandidateKey, UnresolvedCondition
 from code.models import EvidenceBundle
 
+from .creative import (
+    CachedVisualObservation,
+    VisualHypothesis,
+    VisualObservation,
+)
+
 
 class InterpretationError(ValueError):
     """A model response cannot be represented by the interpretation contract."""
@@ -71,6 +77,8 @@ class PlanReview:
     completed: bool = True
     experiment_proposals: tuple[ExperimentProposal, ...] = ()
     creative_recommendations: tuple[CreativeRecommendation, ...] = ()
+    creative_observations: tuple[VisualObservation, ...] = ()
+    creative_hypotheses: tuple[VisualHypothesis, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +132,8 @@ _PLAN_REVIEW_FIELDS = frozenset(
         "evidence_references",
         "experiment_proposals",
         "creative_recommendations",
+        "creative_observations",
+        "creative_hypotheses",
     }
 )
 _DETERMINISTIC_FILTERS = frozenset(
@@ -288,6 +298,8 @@ def parse_plan_review(
     case_id: str,
     bundle: EvidenceBundle | None = None,
     creative_ad_ids: frozenset[str] = frozenset(),
+    visual_asset_references: Mapping[str, tuple[str, ...]] | None = None,
+    cached_creative_observations: tuple[CachedVisualObservation, ...] = (),
 ) -> PlanReview:
     data = _object(payload, "plan review")
     unresolved: list[UnresolvedCondition] = []
@@ -350,6 +362,31 @@ def parse_plan_review(
                 source_ids=(case_id,),
             )
         )
+    visual_references = visual_asset_references or {}
+    visual_observations = (
+        _visual_observations(
+            data,
+            bundle,
+            valid_source_ids,
+            creative_ad_ids,
+            visual_references,
+            cached_creative_observations,
+            unresolved,
+        )
+        if bundle is not None
+        else ()
+    )
+    visual_hypotheses = (
+        _visual_hypotheses(
+            data,
+            bundle,
+            valid_source_ids,
+            visual_observations,
+            unresolved,
+        )
+        if bundle is not None
+        else ()
+    )
     experiments = (
         _experiment_proposals(data, bundle, valid_source_ids, unresolved)
         if bundle is not None
@@ -361,6 +398,7 @@ def parse_plan_review(
             bundle,
             valid_source_ids,
             creative_ad_ids,
+            visual_references,
             unresolved,
         )
         if bundle is not None
@@ -374,7 +412,167 @@ def parse_plan_review(
         unresolved_conditions=tuple(unresolved),
         experiment_proposals=experiments,
         creative_recommendations=creatives,
+        creative_observations=visual_observations,
+        creative_hypotheses=visual_hypotheses,
     )
+
+
+def _visual_observations(
+    data: Mapping[str, Any],
+    bundle: EvidenceBundle,
+    valid_source_ids: frozenset[str],
+    creative_ad_ids: frozenset[str],
+    visual_references: Mapping[str, tuple[str, ...]],
+    cached: tuple[CachedVisualObservation, ...],
+    unresolved: list[UnresolvedCondition],
+) -> tuple[VisualObservation, ...]:
+    raw_observations = data.get("creative_observations", [])
+    if not isinstance(raw_observations, list):
+        raise InterpretationError("Plan review creative_observations must be an array.")
+    results: dict[str, VisualObservation] = {
+        item.reference_label: VisualObservation(
+            item.ad_variant_id,
+            item.asset_reference,
+            item.timestamp,
+            item.observation,
+            item.source_ids,
+        )
+        for item in cached
+    }
+    cached_references = {item.reference_label for item in cached}
+    for raw in raw_observations:
+        item = _object(raw, "creative observation")
+        expected = {
+            "ad_variant_id",
+            "asset_reference",
+            "timestamp",
+            "observation",
+            "source_ids",
+        }
+        if set(item) != expected:
+            raise InterpretationError(
+                "Creative observations require ad_variant_id, asset_reference, "
+                "timestamp, observation, and source_ids."
+            )
+        ad_id = _string(item, "ad_variant_id")
+        asset_reference = _string(item, "asset_reference")
+        timestamp = item["timestamp"]
+        if timestamp is not None and not isinstance(timestamp, str):
+            raise InterpretationError("Creative observation timestamp must be a string or null.")
+        observation = _string(item, "observation")
+        source_ids, invalid_ids = _valid_source_ids(
+            item,
+            "source_ids",
+            valid_source_ids,
+        )
+        reference_label = (
+            asset_reference if timestamp is None else f"{asset_reference} @ {timestamp}"
+        )
+        required_sources = set(visual_references.get(reference_label, ()))
+        if (
+            not observation
+            or not required_sources
+            or reference_label in cached_references
+            or ad_id not in creative_ad_ids
+            or ad_id not in required_sources
+            or invalid_ids
+            or not required_sources.issubset(source_ids)
+        ):
+            unresolved.append(
+                UnresolvedCondition(
+                    code="creative_observation_unverified",
+                    detail="A visual observation did not match a supplied image or timestamped frame and was omitted.",
+                    source_ids=(bundle.request.case_id,),
+                    blocking=False,
+                )
+            )
+            continue
+        results[reference_label] = VisualObservation(
+            ad_id,
+            asset_reference,
+            timestamp,
+            observation,
+            tuple(sorted(set(source_ids))),
+        )
+    missing = set(visual_references) - set(results)
+    if missing:
+        unresolved.append(
+            UnresolvedCondition(
+                code="creative_observation_missing",
+                detail=f"No grounded observation was returned for {len(missing)} supplied visual asset(s).",
+                source_ids=(bundle.request.case_id,),
+            )
+        )
+    return tuple(results[key] for key in sorted(results))
+
+
+def _visual_hypotheses(
+    data: Mapping[str, Any],
+    bundle: EvidenceBundle,
+    valid_source_ids: frozenset[str],
+    observations: tuple[VisualObservation, ...],
+    unresolved: list[UnresolvedCondition],
+) -> tuple[VisualHypothesis, ...]:
+    raw_hypotheses = data.get("creative_hypotheses", [])
+    if not isinstance(raw_hypotheses, list):
+        raise InterpretationError("Plan review creative_hypotheses must be an array.")
+    valid_observations = {
+        item.reference_label: item for item in observations
+    }
+    results: list[VisualHypothesis] = []
+    for raw in raw_hypotheses:
+        item = _object(raw, "creative hypothesis")
+        expected = {
+            "ad_variant_id",
+            "asset_reference",
+            "timestamp",
+            "hypothesis",
+            "source_ids",
+        }
+        if set(item) != expected:
+            raise InterpretationError(
+                "Creative hypotheses require ad_variant_id, asset_reference, "
+                "timestamp, hypothesis, and source_ids."
+            )
+        ad_id = _string(item, "ad_variant_id")
+        asset_reference = _string(item, "asset_reference")
+        timestamp = item["timestamp"]
+        if timestamp is not None and not isinstance(timestamp, str):
+            raise InterpretationError("Creative hypothesis timestamp must be a string or null.")
+        hypothesis = _string(item, "hypothesis")
+        source_ids, invalid_ids = _valid_source_ids(
+            item,
+            "source_ids",
+            valid_source_ids,
+        )
+        label = asset_reference if timestamp is None else f"{asset_reference} @ {timestamp}"
+        observation = valid_observations.get(label)
+        if (
+            observation is None
+            or observation.ad_variant_id != ad_id
+            or not hypothesis
+            or invalid_ids
+            or not set(observation.source_ids).issubset(source_ids)
+        ):
+            unresolved.append(
+                UnresolvedCondition(
+                    code="creative_hypothesis_unverified",
+                    detail="A creative hypothesis was not anchored to a verified asset observation and was omitted.",
+                    source_ids=(bundle.request.case_id,),
+                    blocking=False,
+                )
+            )
+            continue
+        results.append(
+            VisualHypothesis(
+                ad_id,
+                asset_reference,
+                timestamp,
+                hypothesis,
+                tuple(sorted(set(source_ids))),
+            )
+        )
+    return tuple(results)
 
 
 def _experiment_proposals(
@@ -472,6 +670,7 @@ def _creative_recommendations(
     bundle: EvidenceBundle,
     valid_source_ids: frozenset[str],
     creative_ad_ids: frozenset[str],
+    visual_references: Mapping[str, tuple[str, ...]],
     unresolved: list[UnresolvedCondition],
 ) -> tuple[CreativeRecommendation, ...]:
     raw_recommendations = data.get("creative_recommendations", [])
@@ -479,7 +678,12 @@ def _creative_recommendations(
         raise InterpretationError(
             "Plan review creative_recommendations must be an array."
         )
-    ads = {ad.ad_id: ad for ad in bundle.client.ads}
+    ads = {
+        ad.ad_id: ad
+        for ad in bundle.client.ads
+        if ad.ad_source == "campaign"
+        and ad.campaign_id == bundle.request.campaign_id
+    }
     recommendations: list[CreativeRecommendation] = []
     for raw in raw_recommendations:
         item = _object(raw, "creative recommendation")
@@ -521,6 +725,8 @@ def _creative_recommendations(
                 "headline",
                 "visual",
                 "video",
+                "image",
+                "frame",
                 "rewrite",
             )
         )
@@ -534,26 +740,8 @@ def _creative_recommendations(
                 for text in (ad.ad_copy or "", ad.cta or "")
             )
         )
-        creative_source_text = " ".join(
-            text
-            for text in (
-                bundle.request.question,
-                quote,
-                reference or "",
-                ad.ad_copy if ad is not None else "",
-                ad.cta if ad is not None else "",
-            )
-            if text
-        )
-        valid = (
-            creative_requested
-            and element.casefold() in {"copy", "text", "headline", "cta"}
-            and grounded_quote
-            and not invalid_ids
-            and _numeric_claims_grounded(
-                (proposed_change,),
-                (creative_source_text,),
-            )
+        text_recommendation = (
+            element.casefold() in {"copy", "text", "headline", "cta"}
             and (
                 ad_id is None
                 and bundle.request.case_id in source_ids
@@ -563,12 +751,43 @@ def _creative_recommendations(
                 and text_is_grounded
             )
         )
+        visual_recommendation = (
+            element.casefold() == "visual"
+            and ad_id is not None
+            and ad_id in creative_ad_ids
+            and ad_id in source_ids
+            and isinstance(reference, str)
+            and reference in visual_references
+            and set(visual_references[reference]).issubset(source_ids)
+        )
+        creative_source_text = " ".join(
+            text
+            for text in (
+                bundle.request.question,
+                quote,
+                reference if text_recommendation else "",
+                ad.ad_copy if ad is not None else "",
+                ad.cta if ad is not None else "",
+            )
+            if text
+        )
+        valid = (
+            creative_requested
+            and grounded_quote
+            and not invalid_ids
+            and _numeric_claims_grounded(
+                (proposed_change,),
+                (creative_source_text,),
+            )
+            and (text_recommendation or visual_recommendation)
+        )
         if not valid:
             unresolved.append(
                 UnresolvedCondition(
                     code="creative_recommendation_unverified",
-                    detail="A creative suggestion lacked a request-grounded, retrieved text reference and was omitted; visual details are not inferred.",
+                    detail="A creative suggestion lacked a request-grounded text or observed-asset reference and was omitted.",
                     source_ids=(bundle.request.case_id,),
+                    blocking=False,
                 )
             )
             continue

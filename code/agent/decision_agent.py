@@ -15,13 +15,22 @@ from code.engine.contracts import (
     ValidationResult,
     ValidationViolation,
 )
-from code.models import EvidenceBundle, EvidenceReference
+from code.engine.reversal import DecisionReversalEngine, ReversalFinding
+from code.models import CreativeMetadata, EvidenceBundle, EvidenceReference
 from code.prompts.decision_agent import (
     DECISION_AGENT_SYSTEM_PROMPT,
     PLAN_REVIEW_SYSTEM_PROMPT,
 )
 
 from .contracts import ChatMessage
+from .creative import (
+    CachedVisualObservation,
+    CreativeObservationCache,
+    PreparedCreativeInputs,
+    multimodal_content,
+    prepare_creative_inputs,
+    remember_visual_observations,
+)
 from .interpretation import (
     InterpretationError,
     PlanReview,
@@ -141,6 +150,7 @@ class DecisionResult:
     incomplete_agentic_deliverables: tuple[str, ...] = ()
     failure_reason: str | None = None
     output_row: dict[str, str] | None = None
+    reversal_findings: tuple[ReversalFinding, ...] = ()
 
     @property
     def actionable(self) -> bool:
@@ -168,6 +178,7 @@ class DecisionAgent:
         self.max_tool_rounds = max_tool_rounds
         self.max_tool_calls_per_response = max_tool_calls_per_response
         self.max_repair_attempts = max_repair_attempts
+        self.creative_cache = CreativeObservationCache()
 
     def run(
         self,
@@ -225,6 +236,43 @@ class DecisionAgent:
         else:
             result = replace(result, response_retries=response_retries)
         verified = self._verify_and_repair(bundle, registry, result)
+        if verified.plan is not None:
+            reversal = DecisionReversalEngine().analyze(
+                bundle,
+                verified.interpretation.structured_constraints,
+                verified.plan,
+            )
+            verified = replace(
+                verified,
+                reversal_findings=reversal.findings,
+                unresolved_conditions=_deduplicate_conditions(
+                    list(verified.unresolved_conditions)
+                    + list(reversal.unresolved_conditions)
+                ),
+            )
+            if reversal.findings or reversal.unresolved_conditions:
+                self._trace_event(
+                    bundle.request.case_id,
+                    "decision_reversal_analysis_completed",
+                    result_summary={
+                        "hypothetical": True,
+                        "finding_count": len(reversal.findings),
+                        "unresolved_count": len(reversal.unresolved_conditions),
+                        "decision_changes": sum(
+                            finding.decision_changed is True
+                            for finding in reversal.findings
+                        ),
+                    },
+                    source_ids=tuple(
+                        sorted(
+                            {
+                                source_id
+                                for finding in reversal.findings
+                                for source_id in finding.source_ids
+                            }
+                        )
+                    ),
+                )
         try:
             output_row = assemble_decision_output(verified, bundle)
         except OutputContractError as error:
@@ -322,6 +370,88 @@ class DecisionAgent:
                 "The independent validator returned an unexpected result type."
             )
 
+        creative_ad_ids = _creative_ad_ids(interpretation_run.tool_calls)
+        visual_required = _requires_visual_inspection(request.question)
+        prepared_visuals = PreparedCreativeInputs((), (), ())
+        if visual_required:
+            if not creative_ad_ids:
+                creative_ad_ids = frozenset(
+                    allocation.ad_id for allocation in plan.allocations
+                )
+            creative_metadata = []
+            for ad_id in sorted(creative_ad_ids):
+                execution = self._host_tool(
+                    registry,
+                    "get_creative_metadata",
+                    {"ad_id": ad_id},
+                    orchestration_calls,
+                )
+                if (
+                    execution is not None
+                    and isinstance(execution.result, CreativeMetadata)
+                ):
+                    creative_metadata.append(execution.result)
+            if creative_metadata:
+                prepared_visuals = prepare_creative_inputs(
+                    tuple(creative_metadata),
+                    bundle,
+                    provider=self.client.provider.name,
+                    model=self.client.config.model,
+                    cache=self.creative_cache,
+                    usage_tracker=self.client.usage_tracker,
+                )
+            if not prepared_visuals.assets and not prepared_visuals.cached_observations:
+                prepared_visuals = replace(
+                    prepared_visuals,
+                    unresolved_conditions=prepared_visuals.unresolved_conditions
+                    + (
+                        UnresolvedCondition(
+                            code="visual_creative_analysis_unavailable",
+                            detail="The request requires visual inspection, but no supported supplied image or timestamped video frame was available.",
+                            source_ids=(request.case_id,),
+                        ),
+                    ),
+                )
+            self._trace_event(
+                request.case_id,
+                "creative_assets_prepared",
+                result_summary={
+                    "image_or_frame_count": len(prepared_visuals.assets),
+                    "cached_observation_count": len(
+                        prepared_visuals.cached_observations
+                    ),
+                    "unresolved_count": len(
+                        prepared_visuals.unresolved_conditions
+                    ),
+                    "references": tuple(
+                        sorted(prepared_visuals.references)
+                    ),
+                },
+                source_ids=tuple(
+                    sorted(
+                        {
+                            source_id
+                            for source_ids in prepared_visuals.references.values()
+                            for source_id in source_ids
+                        }
+                    )
+                ),
+            )
+
+        review_context = _plan_review_input(
+            bundle,
+            plan,
+            validation,
+            constraints,
+            creative_ad_ids,
+            include_comparisons=bool(interpretation.comparison_requirements),
+            prepared_visuals=prepared_visuals,
+        )
+        review_content = (
+            multimodal_content(review_context, prepared_visuals)
+            if prepared_visuals.assets
+            else review_context
+        )
         review_run = self._tool_agent(max_tool_rounds=1).run(
             request.case_id,
             registry,
@@ -329,14 +459,7 @@ class DecisionAgent:
                 ChatMessage("system", PLAN_REVIEW_SYSTEM_PROMPT),
                 ChatMessage(
                    "user",
-                   _plan_review_input(
-                       bundle,
-                       plan,
-                       validation,
-                       constraints,
-                       _creative_ad_ids(interpretation_run.tool_calls),
-                       include_comparisons=bool(interpretation.comparison_requirements),
-                   ),
+                  review_content,
                 ),
             ),
             response_format={"type": "json_object"},
@@ -357,6 +480,11 @@ class DecisionAgent:
             for source_id in comparison["source_ids"]
         )
         available_source_ids.update(_creative_ad_ids(interpretation_run.tool_calls))
+        available_source_ids.update(
+            source_id
+            for source_ids in prepared_visuals.references.values()
+            for source_id in source_ids
+        )
         review = parse_plan_review(
             review_run.structured_response,
             expected_rejected_candidates=frozenset(
@@ -367,7 +495,16 @@ class DecisionAgent:
             valid_source_ids=frozenset(available_source_ids),
             case_id=request.case_id,
             bundle=bundle,
-            creative_ad_ids=_creative_ad_ids(interpretation_run.tool_calls),
+            creative_ad_ids=creative_ad_ids,
+            visual_asset_references=prepared_visuals.references,
+            cached_creative_observations=prepared_visuals.cached_observations,
+        )
+        remember_visual_observations(
+            prepared_visuals,
+            review.creative_observations,
+            provider=self.client.provider.name,
+            model=self.client.config.model,
+            cache=self.creative_cache,
         )
 
         tool_records = (
@@ -379,23 +516,14 @@ class DecisionAgent:
         unresolved.extend(interpretation.unresolved_conditions)
         unresolved.extend(plan.unresolved_conditions)
         unresolved.extend(review.unresolved_conditions)
-        if _requires_visual_inspection(
-            request.question,
-            interpretation.creative_inspection_requirements,
-        ):
-            unresolved.append(
-                UnresolvedCondition(
-                    code="visual_creative_analysis_unavailable",
-                    detail="The request requires visual inspection; this phase retrieves metadata and video reports but does not analyze image or video pixels.",
-                    source_ids=(request.case_id,),
-                )
-            )
+        unresolved.extend(prepared_visuals.unresolved_conditions)
         unresolved.extend(_tool_call_conditions(tool_records, request.case_id))
         unresolved.extend(
             _missing_interpretation_tools(
                 interpretation,
                 interpretation_run.tool_calls,
                 request.case_id,
+                visual_required=visual_required,
             )
         )
         unresolved.extend(
@@ -431,6 +559,32 @@ class DecisionAgent:
             set(interpretation_run.source_ids)
             | set(review.evidence_references)
             | set(plan_source_ids),
+        )
+        evidence_references = _evidence_references(
+            bundle,
+            {
+                reference.source_id for reference in evidence_references
+            }
+            | {
+                source_id
+                for source_ids in prepared_visuals.references.values()
+                for source_id in source_ids
+            }
+            | {
+                source_id
+                for recommendation in review.creative_recommendations
+                for source_id in recommendation.source_ids
+            }
+            | {
+                source_id
+                for observation in review.creative_observations
+                for source_id in observation.source_ids
+            }
+            | {
+                source_id
+                for hypothesis in review.creative_hypotheses
+                for source_id in hypothesis.source_ids
+            },
         )
         return DecisionResult(
             case_id=request.case_id,
@@ -797,6 +951,20 @@ class DecisionAgent:
     ) -> tuple[PlanReview, tuple[ToolCallRecord, ...]]:
         constraints = previous_result.interpretation.structured_constraints
         creative_ad_ids = _creative_ad_ids(records)
+        cached_visual_observations = tuple(
+            CachedVisualObservation(
+                item.ad_variant_id,
+                item.asset_reference,
+                item.timestamp,
+                item.source_ids,
+                item.observation,
+            )
+            for item in previous_result.plan_review.creative_observations
+        )
+        visual_references = {
+            item.reference_label: item.source_ids
+            for item in cached_visual_observations
+        }
         review_run = self._tool_agent(max_tool_rounds=1).run(
             bundle.request.case_id,
             registry,
@@ -812,6 +980,9 @@ class DecisionAgent:
                         creative_ad_ids,
                         include_comparisons=bool(
                             previous_result.interpretation.comparison_requirements
+                        ),
+                        cached_creative_observations=(
+                            cached_visual_observations
                         ),
                     ),
                 ),
@@ -850,6 +1021,8 @@ class DecisionAgent:
             case_id=bundle.request.case_id,
             bundle=bundle,
             creative_ad_ids=creative_ad_ids,
+            visual_asset_references=visual_references,
+            cached_creative_observations=cached_visual_observations,
         )
         return review, review_run.tool_calls
 
@@ -1394,6 +1567,8 @@ def _plan_review_input(
     creative_ad_ids: frozenset[str],
     *,
     include_comparisons: bool,
+    prepared_visuals: PreparedCreativeInputs | None = None,
+    cached_creative_observations: tuple[CachedVisualObservation, ...] = (),
 ) -> str:
     def metric_summary(metric: Metric) -> dict[str, Any]:
         return {
@@ -1431,8 +1606,35 @@ def _plan_review_input(
             "cta": ad.cta,
             "source_id": ad.ad_id,
         }
-        for ad in bundle.client.ads
+        for ad in bundle.client.ads + bundle.peers.ads
         if ad.ad_id in creative_ad_ids
+    ]
+    visual_manifest = (
+        [
+            {
+                "ad_variant_id": asset.ad_variant_id,
+                "asset_reference": asset.asset_reference,
+                "timestamp": asset.timestamp,
+                "source_ids": asset.source_ids,
+            }
+            for asset in prepared_visuals.assets
+        ]
+        if prepared_visuals is not None
+        else []
+    )
+    cached_observations = [
+        {
+            "ad_variant_id": item.ad_variant_id,
+            "asset_reference": item.asset_reference,
+            "timestamp": item.timestamp,
+            "observation": item.observation,
+            "source_ids": item.source_ids,
+        }
+        for item in (
+            prepared_visuals.cached_observations
+            if prepared_visuals is not None
+            else cached_creative_observations
+        )
     ]
     review_context = {
         "case_id": bundle.request.case_id,
@@ -1447,6 +1649,8 @@ def _plan_review_input(
         },
         "comparison_evidence": comparisons,
         "retrieved_creative_text": creative_metadata,
+        "visual_asset_manifest": visual_manifest,
+        "cached_visual_observations": cached_observations,
         "plan": {
             "objective": plan.objective,
             "budget_usd": str(plan.budget_usd),
@@ -1493,6 +1697,8 @@ def _plan_review_input(
             "evidence_references",
             "experiment_proposals",
             "creative_recommendations",
+            "creative_observations",
+            "creative_hypotheses",
         ],
         "instructions": [
             "List every rejected client candidate in reviewed_rejected_candidates using its exact ad_id and scope_id.",
@@ -1501,7 +1707,8 @@ def _plan_review_input(
             "Describe existing comparisons only as observations; do not claim causation.",
             "Only propose an experiment if the request asks for one. It must have exactly two arms, one varied element, held-fixed variables, the exact success_event, and the secondary metric with its exact operator and limit as a guardrail. The decision_rule must name both. Include an exact source_quote from the request question and valid source_ids.",
             "Do not invent experiment costs, fees, or deadlines. The host will add only values parsed from explicit request text.",
-            "Creative recommendations may change retrieved ad copy or CTA only. Cite an exact reference from that text and an exact source_quote from the request. Do not infer visual content; return no visual recommendation.",
+            "For attached images and timestamped frames, report only directly visible observations with the exact asset_reference and timestamp in creative_observations. Put interpretation or expected effects only in creative_hypotheses, never present them as evidence or causal findings. Cite every visual claim with the supplied source_ids.",
+            "Creative recommendations may address retrieved copy/CTA or an observed visual asset; visual references must exactly match an observed asset_reference and timestamp. Include an exact source_quote from the request. Never invent visual details.",
             "Return empty arrays for unsupported or unrequested deliverables.",
         ],
     }
@@ -1625,20 +1832,41 @@ def _creative_ad_ids(records: tuple[ToolCallRecord, ...] | list[ToolCallRecord])
     )
 
 
-def _requires_visual_inspection(
-    question: str,
-    requirements: tuple[str, ...],
-) -> bool:
-    text = (question + " " + " ".join(requirements)).casefold()
+def _requires_visual_inspection(question: str) -> bool:
+    text = question.casefold()
     return any(
         marker in text
         for marker in (
-            "image",
-            "visual",
-            "frame",
-            "on-screen",
-            "shown in",
+            "inspect creative",
+            "review creative",
+            "analyze creative",
+            "analyse creative",
+            "creative inspection",
+            "creative review",
+            "creative analysis",
+            "inspect the image",
+            "review the image",
+            "analyze the image",
+            "analyse the image",
+            "inspect the video",
+            "review the video",
+            "analyze the video",
+            "analyse the video",
+            "inspect this image",
+            "review this image",
+            "analyze this image",
+            "inspect this video",
+            "review this video",
+            "analyze this video",
             "what is visible",
+            "what's visible",
+            "what is shown",
+            "visual recommendation",
+            "visual analysis",
+            "creative recommendation",
+            "creative feedback",
+            "opening shot",
+            "opening-shot",
         )
     )
 
@@ -1662,6 +1890,8 @@ def _missing_interpretation_tools(
     interpretation: RequestInterpretation,
     records: tuple[ToolCallRecord, ...],
     case_id: str,
+    *,
+    visual_required: bool = False,
 ) -> tuple[UnresolvedCondition, ...]:
     successful = {record.name for record in records if record.succeeded}
     required = {
@@ -1677,7 +1907,7 @@ def _missing_interpretation_tools(
     }
     if interpretation.comparison_requirements:
         required.add("get_ab_comparisons")
-    if interpretation.creative_inspection_requirements:
+    if visual_required:
         if not {
             "get_creative_metadata",
             "get_video_segment_evidence",

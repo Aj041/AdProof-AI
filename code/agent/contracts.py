@@ -20,7 +20,7 @@ class ToolCall:
 @dataclass(frozen=True, slots=True)
 class ChatMessage:
     role: MessageRole
-    content: str | None = None
+    content: str | list[dict[str, Any]] | None = None
     name: str | None = None
     tool_call_id: str | None = None
     tool_calls: tuple[ToolCall, ...] = ()
