@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from code.agent import (
     ChatResponse,
@@ -14,6 +16,8 @@ from code.agent import (
     LLMClient,
     MockProvider,
     ProviderConfig,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
     ToolCall,
     TraceWriter,
     UsageTracker,
@@ -205,6 +209,40 @@ class DecisionAgentTests(unittest.TestCase):
             self.registry,
         )
         return result, provider
+
+    def _run_provider(
+        self,
+        provider: MockProvider,
+        *,
+        config: ProviderConfig | None = None,
+        trace_writer: TraceWriter | None = None,
+        max_repair_attempts: int = 2,
+        max_tool_calls_per_response: int = 16,
+    ) -> Any:
+        client = LLMClient(provider, config or _config(), UsageTracker())
+        agent = DecisionAgent(
+            client,
+            trace_writer=trace_writer,
+            max_repair_attempts=max_repair_attempts,
+            max_tool_calls_per_response=max_tool_calls_per_response,
+        )
+        return agent.run(self.bundle, self.registry)
+
+    def _good_and_invalid_plan(self) -> tuple[Any, Any]:
+        constraints = ConstraintExtractor().extract(self.bundle)
+        candidates = CandidateBuilder().build(self.bundle, constraints)
+        good_plan = BudgetAllocator().allocate(
+            self.bundle,
+            constraints,
+            candidates,
+        )
+        self.assertTrue(good_plan.allocations)
+        first_allocation = replace(good_plan.allocations[0], source_ids=())
+        invalid_plan = replace(
+            good_plan,
+            allocations=(first_allocation, *good_plan.allocations[1:]),
+        )
+        return good_plan, invalid_plan
 
     def test_end_to_end_interpretation_tool_selection_plan_and_validation(self) -> None:
         result, provider = self._run()
@@ -428,6 +466,252 @@ class DecisionAgentTests(unittest.TestCase):
         self.assertIn(
             "unknown_reviewed_candidate",
             {condition.code for condition in result.unresolved_conditions},
+        )
+
+    def test_invalid_structured_output_retries_and_recovers(self) -> None:
+        provider = MockProvider(
+            [
+                ChatResponse(
+                    "{invalid-json",
+                    usage=ProviderUsage(input_tokens=8, output_tokens=3),
+                ),
+                *self._responses(),
+            ]
+        )
+
+        result = self._run_provider(provider)
+
+        self.assertEqual(result.response_retries, 1)
+        self.assertEqual(result.status, "validated")
+        self.assertTrue(result.validation.valid)
+        self.assertEqual(result.usage.model_calls, len(provider.requests))
+        self.assertTrue(
+            any(
+                condition.code == "invalid_model_output_recovered"
+                for condition in result.unresolved_conditions
+            )
+        )
+
+    def test_repeated_invalid_responses_use_explicit_deterministic_fallback(self) -> None:
+        invalid_responses = [
+            ChatResponse(
+                "not-json",
+                usage=ProviderUsage(input_tokens=5, output_tokens=2),
+            )
+            for _ in range(3)
+        ]
+        provider = MockProvider(invalid_responses)
+
+        result = self._run_provider(provider)
+
+        self.assertEqual(result.response_retries, 2)
+        self.assertEqual(result.status, "fallback")
+        self.assertTrue(result.fallback_used)
+        self.assertFalse(result.actionable)
+        self.assertIsNotNone(result.plan)
+        self.assertTrue(result.validation.valid)
+        self.assertFalse(result.plan_review.completed)
+        self.assertIn(
+            "model_request_interpretation",
+            result.incomplete_agentic_deliverables,
+        )
+        self.assertEqual(result.usage.model_calls, 3)
+        self.assertEqual(result.usage.failures, 0)
+
+    def test_provider_timeout_retries_are_bounded_and_fall_back(self) -> None:
+        provider = MockProvider(
+            [
+                ProviderTimeoutError("timeout"),
+                ProviderTimeoutError("timeout"),
+            ]
+        )
+
+        result = self._run_provider(
+            provider,
+            config=replace(_config(), max_retries=1),
+        )
+
+        self.assertEqual(result.status, "fallback")
+        self.assertEqual(result.failure_reason, "ProviderTimeoutError")
+        self.assertTrue(result.fallback_used)
+        self.assertEqual(result.usage.model_calls, 2)
+        self.assertEqual(result.usage.failures, 2)
+        self.assertFalse(result.actionable)
+
+    def test_provider_rate_limit_uses_labeled_fallback(self) -> None:
+        provider = MockProvider([ProviderRateLimitError("rate limited")])
+
+        result = self._run_provider(provider)
+
+        self.assertEqual(result.status, "fallback")
+        self.assertEqual(result.failure_reason, "ProviderRateLimitError")
+        self.assertTrue(result.fallback_used)
+        self.assertEqual(result.usage.model_calls, 1)
+        self.assertEqual(result.usage.failures, 1)
+        self.assertFalse(result.actionable)
+
+    def test_tool_call_limit_uses_deterministic_fallback(self) -> None:
+        provider = MockProvider(
+            [
+                _tool_response(
+                    _call("too-many-1", "get_campaign_brief"),
+                    _call("too-many-2", "get_eligible_scopes"),
+                )
+            ]
+        )
+
+        result = self._run_provider(
+            provider,
+            max_tool_calls_per_response=1,
+        )
+
+        self.assertEqual(result.status, "fallback")
+        self.assertEqual(result.failure_reason, "ToolLoopLimitError")
+        self.assertTrue(result.fallback_used)
+        self.assertEqual(result.usage.model_calls, 1)
+        self.assertTrue(result.validation.valid)
+        self.assertFalse(result.actionable)
+
+    def test_validator_guided_repair_refreshes_evidence_and_revalidates(self) -> None:
+        good_plan, invalid_plan = self._good_and_invalid_plan()
+        provider = MockProvider(self._responses())
+
+        with patch(
+            "code.agent.registry.BudgetAllocator.allocate",
+            side_effect=[invalid_plan, good_plan],
+        ):
+            result = self._run_provider(provider)
+
+        self.assertEqual(result.repair_attempts, 1)
+        self.assertEqual(len(result.validation_history), 2)
+        self.assertFalse(result.validation_history[0].valid)
+        self.assertTrue(result.validation.valid)
+        self.assertEqual(result.plan, good_plan)
+        self.assertEqual(result.status, "fallback")
+        self.assertIn(
+            "model_review_of_repaired_plan",
+            result.incomplete_agentic_deliverables,
+        )
+        self.assertTrue(
+            {
+                "get_historical_deliveries",
+                "get_outcome_evidence",
+                "get_secondary_evidence",
+                "get_spending_and_capacity_limits",
+            }.issubset(
+                {
+                    call.name
+                    for call in result.tool_calls
+                    if call.initiated_by == "orchestrator"
+                }
+            )
+        )
+
+    def test_repair_attempts_are_bounded_and_failed_plan_is_not_actionable(self) -> None:
+        _, invalid_plan = self._good_and_invalid_plan()
+        provider = MockProvider(self._responses())
+        with patch(
+            "code.agent.registry.BudgetAllocator.allocate",
+            side_effect=[invalid_plan, invalid_plan, invalid_plan],
+        ):
+            result = self._run_provider(provider, max_repair_attempts=2)
+
+        self.assertEqual(result.repair_attempts, 2)
+        self.assertEqual(len(result.validation_history), 3)
+        self.assertFalse(result.validation.valid)
+        self.assertEqual(result.status, "unresolved")
+        self.assertEqual(result.failure_reason, "maximum_validation_repairs_exhausted")
+        self.assertFalse(result.actionable)
+
+    def test_invalid_plan_is_rejected_when_repair_is_disabled(self) -> None:
+        _, invalid_plan = self._good_and_invalid_plan()
+        provider = MockProvider(self._responses())
+        with patch(
+            "code.agent.registry.BudgetAllocator.allocate",
+            return_value=invalid_plan,
+        ):
+            result = self._run_provider(provider, max_repair_attempts=0)
+
+        self.assertEqual(result.repair_attempts, 0)
+        self.assertFalse(result.validation.valid)
+        self.assertEqual(result.status, "unresolved")
+        self.assertFalse(result.actionable)
+        self.assertTrue(
+            any(
+                condition.code == "plan_validation_failed"
+                for condition in result.unresolved_conditions
+            )
+        )
+
+    def test_unavailable_deterministic_plan_returns_failed_state(self) -> None:
+        provider = MockProvider(self._responses())
+        with patch(
+            "code.agent.registry.BudgetAllocator.allocate",
+            side_effect=ValueError("synthetic allocator failure"),
+        ):
+            result = self._run_provider(provider)
+
+        self.assertEqual(result.status, "failed")
+        self.assertTrue(result.fallback_used)
+        self.assertIsNone(result.plan)
+        self.assertFalse(result.validation.valid)
+        self.assertFalse(result.actionable)
+        self.assertIn(
+            "deterministic_allocation_plan",
+            result.incomplete_agentic_deliverables,
+        )
+        self.assertTrue(
+            any(
+                condition.code == "agent_tool_call_rejected"
+                for condition in result.unresolved_conditions
+            )
+        )
+
+    def test_trace_and_usage_include_format_retry_and_repair(self) -> None:
+        good_plan, invalid_plan = self._good_and_invalid_plan()
+        provider = MockProvider(
+            [
+                ChatResponse(
+                    "not-json",
+                    usage=ProviderUsage(input_tokens=5, output_tokens=2),
+                ),
+                *self._responses(),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            trace_path = Path(temp_dir) / "repair.jsonl"
+            with patch(
+                "code.agent.registry.BudgetAllocator.allocate",
+                side_effect=[invalid_plan, good_plan],
+            ):
+                result = self._run_provider(
+                    provider,
+                    trace_writer=TraceWriter(trace_path),
+                )
+            entries = [
+                json.loads(line)
+                for line in trace_path.read_text(encoding="utf-8").splitlines()
+            ]
+
+        events = {entry["event_type"] for entry in entries}
+        self.assertIn("invalid_model_output", events)
+        self.assertIn("validation_repair_started", events)
+        self.assertIn("validation_repair_succeeded", events)
+        self.assertIn("orchestrator_tool_completed", events)
+        self.assertIn("decision_completed", events)
+        self.assertEqual(result.response_retries, 1)
+        self.assertEqual(result.repair_attempts, 1)
+        self.assertEqual(result.usage.model_calls, len(provider.requests))
+        self.assertEqual(result.usage.input_tokens.provider_reported_calls, len(provider.requests))
+        self.assertTrue(
+            any(
+                entry.get("tool_name") == "get_outcome_evidence"
+                and entry["event_type"] == "orchestrator_tool_completed"
+                for entry in entries
+            )
+        )
+        self.assertTrue(
+            all(entry["case_id"] == self.request.case_id for entry in entries)
         )
 
     def test_registry_case_binding_is_required(self) -> None:

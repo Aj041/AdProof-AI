@@ -66,6 +66,7 @@ class PlanReview:
     observations: tuple[str, ...]
     evidence_references: tuple[str, ...]
     unresolved_conditions: tuple[UnresolvedCondition, ...]
+    completed: bool = True
 
 
 _INTERPRETATION_FIELDS = frozenset(

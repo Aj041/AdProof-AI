@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 
 from code.engine.constraints import ConstraintExtractor, ConstraintSpec
 from code.engine.contracts import (
@@ -13,6 +13,7 @@ from code.engine.contracts import (
     Metric,
     UnresolvedCondition,
     ValidationResult,
+    ValidationViolation,
 )
 from code.models import EvidenceBundle, EvidenceReference
 from code.prompts.decision_agent import (
@@ -22,12 +23,13 @@ from code.prompts.decision_agent import (
 
 from .contracts import ChatMessage
 from .interpretation import (
+    InterpretationError,
     PlanReview,
     RequestInterpretation,
     parse_plan_review,
     parse_request_interpretation,
 )
-from .provider import LLMClient
+from .provider import LLMClient, LLMError, StructuredResponseError
 from .registry import ToolError, ToolRegistry
 from .runtime import ToolCallRecord, ToolCallingAgent
 from .trace import TraceWriter
@@ -38,21 +40,105 @@ class DecisionAgentError(RuntimeError):
     """The agent could not produce a safe structured decision result."""
 
 
+_REGENERABLE_VALIDATION_CODES = frozenset(
+    {
+        "ad_not_client_owned",
+        "ad_scope_spend_cap_exceeded",
+        "aggregate_secondary_limit_failed",
+        "allocation_provenance_incomplete",
+        "allocation_source_unknown",
+        "allocation_status_invalid",
+        "booking_amount_not_exact",
+        "booking_component_unknown",
+        "booking_component_unexpected",
+        "booking_projection_mismatch",
+        "booking_provenance_incomplete",
+        "booking_secondary_projection_missing",
+        "budget_mismatch",
+        "budget_reconciliation_failed",
+        "candidate_missing",
+        "candidate_scope_not_eligible",
+        "candidate_unresolved",
+        "currency_precision_invalid",
+        "duplicate_allocation",
+        "exclusive_booking_limit_exceeded",
+        "minimum_allocation_not_met",
+        "minimum_confirmed_outcomes_not_met",
+        "metric_reconstruction_mismatch",
+        "negative_allocation",
+        "net_value_unavailable",
+        "nonbooking_allocation",
+        "nonpositive_net_value",
+        "outcome_evidence_after_cutoff",
+        "outcome_not_settled",
+        "projected_outcome_calculation_mismatch",
+        "projected_outcome_missing",
+        "qualifying_outcome_not_confirmed",
+        "remaining_capacity_exceeded",
+        "request_budget_exceeded",
+        "scope_not_eligible",
+        "scope_not_in_case",
+        "scope_spend_cap_exceeded",
+        "secondary_evidence_after_cutoff",
+        "secondary_cap_failed",
+        "secondary_limit_failed",
+        "secondary_metric_ambiguous",
+        "secondary_metric_not_confirmed",
+        "shared_spend_cap_exceeded",
+        "unresolved_condition_with_spend",
+    }
+)
+_EVIDENCE_REFRESH_VALIDATION_CODES = frozenset(
+    {
+        "ad_not_client_owned",
+        "ad_scope_spend_cap_exceeded",
+        "aggregate_secondary_limit_failed",
+        "allocation_provenance_incomplete",
+        "allocation_source_unknown",
+        "candidate_missing",
+        "candidate_scope_not_eligible",
+        "candidate_unresolved",
+        "minimum_confirmed_outcomes_not_met",
+        "metric_reconstruction_mismatch",
+        "outcome_evidence_after_cutoff",
+        "outcome_not_settled",
+        "qualifying_outcome_not_confirmed",
+        "remaining_capacity_exceeded",
+        "scope_not_eligible",
+        "scope_not_in_case",
+        "scope_spend_cap_exceeded",
+        "secondary_cap_failed",
+        "secondary_evidence_after_cutoff",
+        "secondary_limit_failed",
+        "secondary_metric_ambiguous",
+        "secondary_metric_not_confirmed",
+        "shared_spend_cap_exceeded",
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class DecisionResult:
     case_id: str
     interpretation: RequestInterpretation
-    plan: DecisionPlan
+    plan: DecisionPlan | None
     validation: ValidationResult
     plan_review: PlanReview
     evidence_references: tuple[EvidenceReference, ...]
     unresolved_conditions: tuple[UnresolvedCondition, ...]
     tool_calls: tuple[ToolCallRecord, ...]
     usage: UsageSnapshot
+    status: Literal["validated", "fallback", "unresolved", "failed"] = "validated"
+    fallback_used: bool = False
+    repair_attempts: int = 0
+    response_retries: int = 0
+    validation_history: tuple[ValidationResult, ...] = ()
+    incomplete_agentic_deliverables: tuple[str, ...] = ()
+    failure_reason: str | None = None
 
     @property
     def actionable(self) -> bool:
-        return self.validation.valid and not any(
+        return self.status == "validated" and self.validation.valid and not any(
             condition.blocking for condition in self.unresolved_conditions
         )
 
@@ -67,16 +153,79 @@ class DecisionAgent:
         trace_writer: TraceWriter | None = None,
         max_tool_rounds: int = 8,
         max_tool_calls_per_response: int = 16,
+        max_repair_attempts: int = 2,
     ) -> None:
+        if not 0 <= max_repair_attempts <= 5:
+            raise ValueError("Repair attempts must be between 0 and 5.")
         self.client = client
         self.trace_writer = trace_writer
         self.max_tool_rounds = max_tool_rounds
         self.max_tool_calls_per_response = max_tool_calls_per_response
+        self.max_repair_attempts = max_repair_attempts
 
     def run(
         self,
         bundle: EvidenceBundle,
         registry: ToolRegistry,
+    ) -> DecisionResult:
+        if registry.case_id != bundle.request.case_id:
+            raise DecisionAgentError(
+                "The tool registry is bound to a different marketing request."
+            )
+        response_retries = 0
+        retry_reason: str | None = None
+        result: DecisionResult | None = None
+        while True:
+            try:
+                result = self._run_once(
+                    bundle,
+                    registry,
+                    retry_reason=retry_reason,
+                )
+                break
+            except (StructuredResponseError, InterpretationError) as error:
+                if response_retries >= self.max_repair_attempts:
+                    retry_reason = type(error).__name__
+                    break
+                response_retries += 1
+                retry_reason = type(error).__name__
+                self._trace_event(
+                    bundle.request.case_id,
+                    "invalid_model_output",
+                    result_summary={
+                        "retry": response_retries,
+                        "stage": "structured_response",
+                    },
+                    error_type=type(error).__name__,
+                    attempt=response_retries,
+                )
+            except (LLMError, DecisionAgentError) as error:
+                retry_reason = type(error).__name__
+                self._trace_event(
+                    bundle.request.case_id,
+                    "agent_stage_failed",
+                    result_summary={"stage": "agent_or_provider"},
+                    error_type=type(error).__name__,
+                )
+                break
+
+        if result is None:
+            result = self._fallback_decision(
+                bundle,
+                registry,
+                response_retries=response_retries,
+                failure_reason=retry_reason or "agent_run_failed",
+            )
+        else:
+            result = replace(result, response_retries=response_retries)
+        return self._verify_and_repair(bundle, registry, result)
+
+    def _run_once(
+        self,
+        bundle: EvidenceBundle,
+        registry: ToolRegistry,
+        *,
+        retry_reason: str | None = None,
     ) -> DecisionResult:
         request = bundle.request
         if registry.case_id != request.case_id:
@@ -90,21 +239,32 @@ class DecisionAgent:
             if definition.name != "build_evidence_bundle"
         )
         interpreter = self._tool_agent()
+        interpretation_messages = (
+            ChatMessage("system", DECISION_AGENT_SYSTEM_PROMPT),
+            ChatMessage(
+                "user",
+                _interpretation_input(bundle, constraints),
+            ),
+        )
+        if retry_reason is not None:
+            interpretation_messages += (
+                ChatMessage(
+                    "user",
+                    "The previous structured response failed validation "
+                    f"({retry_reason}). Return the complete required JSON object.",
+                ),
+            )
         interpretation_run = interpreter.run(
             request.case_id,
             registry,
-            (
-                ChatMessage("system", DECISION_AGENT_SYSTEM_PROMPT),
-                ChatMessage(
-                    "user",
-                    _interpretation_input(bundle, constraints),
-                ),
-            ),
+            interpretation_messages,
             response_format={"type": "json_object"},
             allowed_tool_names=allowed_tool_names,
         )
         if not isinstance(interpretation_run.structured_response, dict):
-            raise DecisionAgentError("The model returned no structured interpretation.")
+            raise InterpretationError(
+                "The model returned no structured interpretation."
+            )
 
         interpretation = parse_request_interpretation(
             interpretation_run.structured_response,
@@ -143,7 +303,7 @@ class DecisionAgent:
             allowed_tool_names=frozenset(),
         )
         if not isinstance(review_run.structured_response, dict):
-            raise DecisionAgentError("The model returned no structured plan review.")
+            raise InterpretationError("The model returned no structured plan review.")
 
         plan_source_ids = _plan_source_ids(plan, constraints)
         available_source_ids = (
@@ -225,6 +385,631 @@ class DecisionAgent:
             usage=review_run.usage,
         )
 
+    def _verify_and_repair(
+        self,
+        bundle: EvidenceBundle,
+        registry: ToolRegistry,
+        result: DecisionResult,
+    ) -> DecisionResult:
+        if result.plan is None:
+            return replace(result, status="failed", failure_reason="plan_unavailable")
+
+        request = bundle.request
+        records = list(result.tool_calls)
+        plan = result.plan
+        validation_history: list[ValidationResult] = []
+        repair_attempts = 0
+        failure_reason = result.failure_reason
+        validation_execution = self._host_tool(
+            registry,
+            "validate_allocation_plan",
+            {},
+            records,
+        )
+        validation = (
+            validation_execution.result
+            if validation_execution is not None
+            and isinstance(validation_execution.result, ValidationResult)
+            else _failed_validation(
+                request.case_id,
+                "validator_execution_failed",
+                "The independent validator did not produce a validation result.",
+            )
+        )
+        validation_history.append(validation)
+        if not validation.valid:
+            self._trace_validation(
+                request.case_id,
+                validation,
+                event_type="validation_failed",
+                attempt=0,
+            )
+
+        while (
+            not validation.valid
+            and repair_attempts < self.max_repair_attempts
+            and _can_regenerate_plan(validation)
+        ):
+            repair_attempts += 1
+            self._trace_event(
+                request.case_id,
+                "validation_repair_started",
+                result_summary={
+                    "repair_attempt": repair_attempts,
+                    "violation_codes": tuple(
+                        violation.code for violation in validation.violations
+                    ),
+                    "strategy": (
+                        "refresh_cutoff_bound_evidence_then_recompute"
+                        if _needs_evidence_refresh(validation)
+                        else "recompute_from_existing_structured_inputs"
+                    ),
+                    "corrected_interpretation_used": False,
+                    "constraints_changed": False,
+                    "cutoff_changed": False,
+                },
+                attempt=repair_attempts,
+            )
+            if _needs_evidence_refresh(validation):
+                self._refresh_validation_evidence(
+                    registry,
+                    records,
+                    attempt=repair_attempts,
+                    plan=plan,
+                )
+            plan_execution = self._host_tool(
+                registry,
+                "generate_deterministic_allocations",
+                {},
+                records,
+                attempt=repair_attempts,
+            )
+            if (
+                plan_execution is None
+                or not isinstance(plan_execution.result, DecisionPlan)
+            ):
+                failure_reason = "deterministic_repair_failed"
+                break
+            plan = plan_execution.result
+            validation_execution = self._host_tool(
+                registry,
+                "validate_allocation_plan",
+                {},
+                records,
+                attempt=repair_attempts,
+            )
+            validation = (
+                validation_execution.result
+                if validation_execution is not None
+                and isinstance(validation_execution.result, ValidationResult)
+                else _failed_validation(
+                    request.case_id,
+                    "validator_execution_failed",
+                    "The independent validator did not produce a result after repair.",
+                )
+            )
+            validation_history.append(validation)
+            self._trace_validation(
+                request.case_id,
+                validation,
+                event_type=(
+                    "validation_repair_succeeded"
+                    if validation.valid
+                    else "validation_repair_failed"
+                ),
+                attempt=repair_attempts,
+            )
+
+        unresolved = [
+            condition
+            for condition in result.unresolved_conditions
+            if condition not in result.plan.unresolved_conditions
+            and not (
+                validation.valid
+                and (
+                    condition.code.startswith("validator_")
+                    or condition.code == "plan_validation_failed"
+                )
+            )
+        ]
+        unresolved.extend(plan.unresolved_conditions)
+        unresolved.extend(
+            _tool_call_conditions(
+                tuple(records[len(result.tool_calls) :]),
+                request.case_id,
+            )
+        )
+        if repair_attempts:
+            unresolved.append(
+                UnresolvedCondition(
+                    code="plan_repaired_after_validation_failure",
+                    detail=f"The deterministic plan was regenerated {repair_attempts} time(s) after validation failed.",
+                    source_ids=(request.case_id,),
+                    blocking=False,
+                )
+            )
+        if result.response_retries:
+            unresolved.append(
+                UnresolvedCondition(
+                    code="invalid_model_output_recovered",
+                    detail=f"Structured model output required {result.response_retries} bounded retry attempt(s).",
+                    source_ids=(request.case_id,),
+                    blocking=False,
+                )
+            )
+        if not validation.valid:
+            if not _can_regenerate_plan(validation):
+                self._trace_event(
+                    request.case_id,
+                    "validation_repair_not_attempted",
+                    result_summary={
+                        "violation_codes": tuple(
+                            violation.code for violation in validation.violations
+                        ),
+                        "reason": "violations_are_not_safely_regenerable",
+                        "corrected_interpretation_used": False,
+                        "constraints_changed": False,
+                        "cutoff_changed": False,
+                    },
+                )
+            elif self.max_repair_attempts == 0:
+                self._trace_event(
+                    request.case_id,
+                    "validation_repair_not_attempted",
+                    result_summary={
+                        "violation_codes": tuple(
+                            violation.code for violation in validation.violations
+                        ),
+                        "reason": "repair_limit_is_zero",
+                        "corrected_interpretation_used": False,
+                        "constraints_changed": False,
+                        "cutoff_changed": False,
+                    },
+                )
+            if not _can_regenerate_plan(validation):
+                failure_reason = failure_reason or (
+                    "validation_violations_not_safely_repairable"
+                )
+            elif repair_attempts >= self.max_repair_attempts:
+                failure_reason = failure_reason or (
+                    "maximum_validation_repairs_exhausted"
+                )
+            else:
+                failure_reason = failure_reason or "deterministic_repair_failed"
+            unresolved.extend(
+                UnresolvedCondition(
+                    code=f"validator_{violation.code}",
+                    detail=violation.detail,
+                    source_ids=violation.source_ids,
+                )
+                for violation in validation.violations
+            )
+            unresolved.append(
+                UnresolvedCondition(
+                    code="plan_validation_failed",
+                    detail="The plan remains invalid after bounded deterministic repair.",
+                    source_ids=(request.case_id,),
+                )
+            )
+
+        fallback_used = result.fallback_used
+        incomplete = list(result.incomplete_agentic_deliverables)
+        if any(
+            condition.code == "required_evidence_tool_not_called"
+            for condition in result.unresolved_conditions
+        ):
+            fallback_used = True
+            incomplete.append("model_required_evidence_tool_selection")
+        review = result.plan_review
+        if repair_attempts:
+            fallback_used = True
+            incomplete.append("model_review_of_repaired_plan")
+            review = replace(
+                review,
+                summary=(
+                    "The original review predates the repaired deterministic plan; "
+                    "a new model review was not completed."
+                ),
+                unresolved_conditions=review.unresolved_conditions
+                + (
+                    UnresolvedCondition(
+                        code="repaired_plan_review_unavailable",
+                        detail="The plan changed after model review; the repaired plan has not received a model review.",
+                        source_ids=(request.case_id,),
+                    ),
+                ),
+                completed=False,
+            )
+        if fallback_used:
+            unresolved.append(
+                UnresolvedCondition(
+                    code="agent_fallback_used",
+                    detail="One or more agentic deliverables remain incomplete; deterministic validation remains authoritative.",
+                    source_ids=(request.case_id,),
+                )
+            )
+        if not validation.valid:
+            status: Literal["validated", "fallback", "unresolved", "failed"] = (
+                "unresolved"
+            )
+        elif fallback_used:
+            status = "fallback"
+        elif any(condition.blocking for condition in unresolved):
+            status = "unresolved"
+        else:
+            status = "validated"
+
+        source_ids = {
+            reference.source_id for reference in result.evidence_references
+        }
+        source_ids.update(
+            _plan_source_ids(plan, result.interpretation.structured_constraints)
+        )
+        source_ids.update(
+            source_id
+            for record in records
+            for source_id in record.source_ids
+        )
+        updated = replace(
+            result,
+            plan=plan,
+            validation=validation,
+            plan_review=review,
+            evidence_references=_evidence_references(bundle, source_ids),
+            unresolved_conditions=_deduplicate_conditions(unresolved),
+            tool_calls=tuple(records),
+            usage=self.client.usage_tracker.snapshot(request.case_id),
+            status=status,
+            fallback_used=fallback_used,
+            repair_attempts=repair_attempts,
+            validation_history=tuple(validation_history),
+            incomplete_agentic_deliverables=tuple(dict.fromkeys(incomplete)),
+            failure_reason=failure_reason,
+        )
+        self._trace_event(
+            request.case_id,
+            "decision_completed",
+            result_summary={
+                "status": updated.status,
+                "fallback_used": updated.fallback_used,
+                "repair_attempts": updated.repair_attempts,
+                "response_retries": updated.response_retries,
+                "incomplete_agentic_deliverables": (
+                    updated.incomplete_agentic_deliverables
+                ),
+                "failure_reason": updated.failure_reason,
+            },
+            source_ids=tuple(sorted(source_ids)),
+            validation=validation,
+            attempt=repair_attempts,
+        )
+        return updated
+
+    def _fallback_decision(
+        self,
+        bundle: EvidenceBundle,
+        registry: ToolRegistry,
+        *,
+        response_retries: int,
+        failure_reason: str,
+    ) -> DecisionResult:
+        request = bundle.request
+        constraints = ConstraintExtractor().extract(bundle)
+        records: list[ToolCallRecord] = []
+        source_ids: set[str] = set()
+        for name in (
+            "get_campaign_brief",
+            "get_eligible_scopes",
+            "get_historical_deliveries",
+            "get_spending_and_capacity_limits",
+        ):
+            execution = self._host_tool(registry, name, {}, records)
+            if execution is None:
+                continue
+            source_ids.update(execution.source_ids)
+            if name == "get_historical_deliveries":
+                delivery_ids = [
+                    delivery.delivery_id for delivery in execution.result
+                ]
+                for report_tool in (
+                    "get_outcome_evidence",
+                    "get_secondary_evidence",
+                ):
+                    report_execution = self._host_tool(
+                        registry,
+                        report_tool,
+                        {"delivery_ids": delivery_ids},
+                        records,
+                    )
+                    if report_execution is not None:
+                        source_ids.update(report_execution.source_ids)
+
+        interpretation = _fallback_interpretation(
+            bundle,
+            constraints,
+            source_ids,
+        )
+        plan_execution = self._host_tool(
+            registry,
+            "generate_deterministic_allocations",
+            {},
+            records,
+        )
+        plan = (
+            plan_execution.result
+            if plan_execution is not None
+            and isinstance(plan_execution.result, DecisionPlan)
+            else None
+        )
+        validation_execution = (
+            self._host_tool(
+                registry,
+                "validate_allocation_plan",
+                {},
+                records,
+            )
+            if plan is not None
+            else None
+        )
+        validation = (
+            validation_execution.result
+            if validation_execution is not None
+            and isinstance(validation_execution.result, ValidationResult)
+            else _failed_validation(
+                request.case_id,
+                "plan_unavailable",
+                "The deterministic fallback did not produce a validated plan.",
+            )
+        )
+        if plan is not None:
+            source_ids.update(_plan_source_ids(plan, constraints))
+        source_ids.update(
+            source_id
+            for record in records
+            for source_id in record.source_ids
+        )
+        unresolved = [
+            *constraints.unresolved_conditions,
+            *interpretation.unresolved_conditions,
+            *_tool_call_conditions(tuple(records), request.case_id),
+            UnresolvedCondition(
+                code="agent_fallback_used",
+                detail=f"Agent orchestration was incomplete ({failure_reason}); only deterministic tools were used for the plan.",
+                source_ids=(request.case_id,),
+            ),
+        ]
+        if plan is not None:
+            unresolved.extend(plan.unresolved_conditions)
+        if not validation.valid:
+            unresolved.extend(
+                UnresolvedCondition(
+                    code=f"validator_{violation.code}",
+                    detail=violation.detail,
+                    source_ids=violation.source_ids,
+                )
+                for violation in validation.violations
+            )
+        status: Literal["validated", "fallback", "unresolved", "failed"]
+        if plan is None:
+            status = "failed"
+        elif not validation.valid:
+            status = "unresolved"
+        else:
+            status = "fallback"
+        result = DecisionResult(
+            case_id=request.case_id,
+            interpretation=interpretation,
+            plan=plan,
+            validation=validation,
+            plan_review=_fallback_review(request.case_id, failure_reason),
+            evidence_references=_evidence_references(bundle, source_ids),
+            unresolved_conditions=_deduplicate_conditions(unresolved),
+            tool_calls=tuple(records),
+            usage=self.client.usage_tracker.snapshot(request.case_id),
+            status=status,
+            fallback_used=True,
+            response_retries=response_retries,
+            validation_history=(validation,) if plan is not None else (),
+            incomplete_agentic_deliverables=tuple(
+                [
+                    "model_request_interpretation",
+                    "model_evidence_tool_selection",
+                    "model_plan_review",
+                ]
+                + (
+                    ["deterministic_allocation_plan", "plan_validation"]
+                    if plan is None
+                    else []
+                )
+            ),
+            failure_reason=failure_reason,
+        )
+        self._trace_event(
+            request.case_id,
+            "decision_failed" if plan is None else "deterministic_fallback_selected",
+            result_summary={
+                "status": result.status,
+                "failure_reason": failure_reason,
+                "validation_valid": validation.valid,
+            },
+            source_ids=tuple(sorted(source_ids)),
+            validation=validation,
+        )
+        return result
+
+    def _host_tool(
+        self,
+        registry: ToolRegistry,
+        name: str,
+        arguments: dict[str, Any],
+        records: list[ToolCallRecord],
+        *,
+        attempt: int | None = None,
+    ) -> Any | None:
+        call_id = f"orchestrator-{len(records) + 1}"
+        try:
+            execution = registry.execute(name, arguments)
+        except ToolError as error:
+            records.append(
+                ToolCallRecord(
+                    call_id=call_id,
+                    name=name,
+                    arguments={},
+                    succeeded=False,
+                    error_type=type(error).__name__,
+                    initiated_by="orchestrator",
+                )
+            )
+            self._trace_event(
+                registry.case_id,
+                "orchestrator_tool_rejected",
+                tool_name=name,
+                arguments={"validated": False, "values": arguments},
+                error_type=type(error).__name__,
+                attempt=attempt,
+            )
+            return None
+        records.append(
+            ToolCallRecord(
+                call_id=call_id,
+                name=execution.name,
+                arguments=execution.arguments,
+                succeeded=True,
+                source_ids=execution.source_ids,
+                initiated_by="orchestrator",
+            )
+        )
+        self._trace_event(
+            registry.case_id,
+            "orchestrator_tool_completed",
+            tool_name=execution.name,
+            arguments={"validated": True, "values": execution.arguments},
+            result_summary=execution.summary,
+            source_ids=execution.source_ids,
+            attempt=attempt,
+        )
+        return execution
+
+    def _refresh_validation_evidence(
+        self,
+        registry: ToolRegistry,
+        records: list[ToolCallRecord],
+        *,
+        attempt: int,
+        plan: DecisionPlan,
+    ) -> None:
+        self._host_tool(
+            registry,
+            "get_campaign_brief",
+            {},
+            records,
+            attempt=attempt,
+        )
+        self._host_tool(
+            registry,
+            "get_eligible_scopes",
+            {},
+            records,
+            attempt=attempt,
+        )
+        for ad_id in sorted({allocation.ad_id for allocation in plan.allocations}):
+            self._host_tool(
+                registry,
+                "get_ad_metadata",
+                {"ad_id": ad_id},
+                records,
+                attempt=attempt,
+            )
+        deliveries = self._host_tool(
+            registry,
+            "get_historical_deliveries",
+            {},
+            records,
+            attempt=attempt,
+        )
+        delivery_ids = (
+            [delivery.delivery_id for delivery in deliveries.result]
+            if deliveries is not None
+            else []
+        )
+        for tool_name, arguments in (
+            ("get_outcome_evidence", {"delivery_ids": delivery_ids}),
+            ("get_secondary_evidence", {"delivery_ids": delivery_ids}),
+            ("get_spending_and_capacity_limits", {}),
+        ):
+            self._host_tool(
+                registry,
+                tool_name,
+                arguments,
+                records,
+                attempt=attempt,
+            )
+
+    def _trace_validation(
+        self,
+        case_id: str,
+        validation: ValidationResult,
+        *,
+        event_type: str,
+        attempt: int,
+    ) -> None:
+        self._trace_event(
+            case_id,
+            event_type,
+            result_summary={
+                "valid": validation.valid,
+                "violation_codes": tuple(
+                    violation.code for violation in validation.violations
+                ),
+            },
+            source_ids=tuple(
+                sorted(
+                    {
+                        source_id
+                        for violation in validation.violations
+                        for source_id in violation.source_ids
+                    }
+                )
+            ),
+            validation=validation,
+            attempt=attempt,
+        )
+
+    def _trace_event(
+        self,
+        case_id: str,
+        event_type: str,
+        *,
+        tool_name: str | None = None,
+        arguments: Any = None,
+        result_summary: Any = None,
+        source_ids: tuple[str, ...] = (),
+        validation: ValidationResult | None = None,
+        error_type: str | None = None,
+        attempt: int | None = None,
+    ) -> None:
+        if self.trace_writer is None:
+            return
+        try:
+            usage = self.client.usage_tracker.snapshot(case_id)
+        except KeyError:
+            usage = None
+        self.trace_writer.write(
+            case_id=case_id,
+            model_identifier=f"{self.client.provider.name}/{self.client.config.model}",
+            event_type=event_type,
+            tool_name=tool_name,
+            arguments=arguments,
+            result_summary=result_summary,
+            source_ids=source_ids,
+            validation=validation,
+            error={"error_type": error_type} if error_type else None,
+            retries=usage.retries if usage is not None else 0,
+            usage=usage,
+            latency_ms=usage.latency_ms if usage is not None else None,
+            attempt=attempt,
+        )
+
     def _tool_agent(self, *, max_tool_rounds: int | None = None) -> ToolCallingAgent:
         return ToolCallingAgent(
             self.client,
@@ -235,60 +1020,131 @@ class DecisionAgent:
             trace_writer=self.trace_writer,
         )
 
-    @staticmethod
     def _execute_plan_tool(
+        self,
         registry: ToolRegistry,
         name: str,
         records: list[ToolCallRecord],
     ) -> DecisionPlan:
-        try:
-            execution = registry.execute(name, {})
-        except ToolError as error:
+        execution = self._host_tool(registry, name, {}, records)
+        if execution is None:
             raise DecisionAgentError(
-                f"The deterministic allocation tool failed: {type(error).__name__}."
-            ) from error
-        records.append(
-            ToolCallRecord(
-                call_id="orchestrator-generate-plan",
-                name=name,
-                arguments={},
-                succeeded=True,
-                source_ids=execution.source_ids,
-                initiated_by="orchestrator",
+                "The deterministic allocation tool could not complete."
             )
-        )
         if not isinstance(execution.result, DecisionPlan):
             raise DecisionAgentError(
                 "The deterministic allocation tool returned an unexpected result."
             )
         return execution.result
 
-    @staticmethod
     def _execute_validation_tool(
+        self,
         registry: ToolRegistry,
         records: list[ToolCallRecord],
     ) -> ValidationResult:
-        try:
-            execution = registry.execute("validate_allocation_plan", {})
-        except ToolError as error:
-            raise DecisionAgentError(
-                f"The independent plan validator failed: {type(error).__name__}."
-            ) from error
-        records.append(
-            ToolCallRecord(
-                call_id="orchestrator-validate-plan",
-                name="validate_allocation_plan",
-                arguments={},
-                succeeded=True,
-                source_ids=execution.source_ids,
-                initiated_by="orchestrator",
-            )
+        execution = self._host_tool(
+            registry,
+            "validate_allocation_plan",
+            {},
+            records,
         )
+        if execution is None:
+            raise DecisionAgentError(
+                "The independent plan validator could not complete."
+            )
         if not isinstance(execution.result, ValidationResult):
             raise DecisionAgentError(
                 "The independent validator returned an unexpected result."
             )
         return execution.result
+
+
+def _can_regenerate_plan(validation: ValidationResult) -> bool:
+    codes = {violation.code for violation in validation.violations}
+    return bool(codes) and codes.issubset(_REGENERABLE_VALIDATION_CODES)
+
+
+def _needs_evidence_refresh(validation: ValidationResult) -> bool:
+    return any(
+        violation.code in _EVIDENCE_REFRESH_VALIDATION_CODES
+        for violation in validation.violations
+    )
+
+
+def _failed_validation(
+    case_id: str,
+    code: str,
+    detail: str,
+) -> ValidationResult:
+    return ValidationResult(
+        valid=False,
+        violations=(ValidationViolation(code, detail, (case_id,)),),
+    )
+
+
+def _fallback_interpretation(
+    bundle: EvidenceBundle,
+    constraints: ConstraintSpec,
+    source_ids: set[str],
+) -> RequestInterpretation:
+    request = bundle.request
+    valid_source_ids = {reference.source_id for reference in bundle.evidence_refs}
+    return RequestInterpretation(
+        case_id=request.case_id,
+        requested_objective=request.objective,
+        qualifying_outcome=request.success_event,
+        required_metrics=(
+            request.success_event,
+            request.secondary_metric,
+            "spend",
+            "cost_per_qualifying_outcome",
+        ),
+        relevant_scope_ids=tuple(
+            sorted(scope.scope_id for scope in bundle.scopes if scope.eligible is True)
+        ),
+        candidate_filters=(),
+        additional_question_constraints=(),
+        comparison_requirements=(),
+        creative_inspection_requirements=(),
+        forecast_requirements=(),
+        sensitivity_requirements=(),
+        required_evidence=(
+            "campaign_brief",
+            "eligible_scopes",
+            "deliveries",
+            "outcomes",
+            "secondary_metrics",
+            "spending_limits",
+        ),
+        required_deliverables=(),
+        evidence_references=tuple(sorted(source_ids & valid_source_ids)),
+        unresolved_ambiguities=("Model request interpretation was unavailable.",),
+        structured_constraints=constraints,
+        unresolved_conditions=(
+            UnresolvedCondition(
+                code="model_interpretation_unavailable",
+                detail="Only the structured request and deterministic constraints were used because model interpretation was unavailable.",
+                source_ids=(request.case_id,),
+            ),
+        ),
+    )
+
+
+def _fallback_review(case_id: str, reason: str) -> PlanReview:
+    return PlanReview(
+        summary=f"Model plan review was not completed ({reason}).",
+        reviewed_rejected_candidates=(),
+        observations=(),
+        evidence_references=(),
+        unresolved_conditions=(
+            UnresolvedCondition(
+                code="model_plan_review_unavailable",
+                detail="Rejected-candidate review and other agentic deliverables remain incomplete.",
+                source_ids=(case_id,),
+            ),
+        ),
+        completed=False,
+    )
 
 
 def _interpretation_input(

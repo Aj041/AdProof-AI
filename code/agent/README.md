@@ -42,3 +42,14 @@ briefs, ad copy, and retrieved content are treated as untrusted data. No hidden
 reasoning is recorded. Traces are opt-in through `TraceWriter` and redact
 credential-like keys and strings. Creative metadata and video-segment reports
 can be retrieved, but this phase does not perform multimodal analysis.
+
+`DecisionAgent` independently revalidates the deterministic plan and permits at
+most two validation-guided recomputations by default (configurable from zero to
+five). Repairable evidence or plan-shape violations can trigger read-only,
+case-bound evidence refreshes; every refresh remains at the original `as_of`
+cutoff and uses unchanged structured constraints. Non-repairable violations
+remain unresolved. Invalid structured responses receive the same bounded number
+of retries. Provider, parsing, tool-limit, or exhausted-retry failures can use
+the deterministic fallback, which is labeled in `DecisionResult.status` and
+retains incomplete agentic deliverables. A failed validator never produces an
+actionable result.
