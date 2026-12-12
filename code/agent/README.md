@@ -1,0 +1,34 @@
+# LLM tool-calling infrastructure
+
+The package provides a synchronous OpenAI-compatible chat-completions provider,
+a mock provider, explicit token-usage accounting, JSONL traces, and a bounded
+tool-call runtime. It does not construct an application prompt or perform
+independent allocation reasoning. The deterministic allocation engine remains
+the only source of numerical allocation plans.
+
+Copy `.env.example` to `.env` and set `LLM_MODEL` and `OPENAI_API_KEY` in the
+process environment. The implementation does not load dotenv files. The
+provider is configured when `ProviderConfig.from_env()` is called; the
+credential itself is read only immediately before an API request. Network calls
+are not made during setup or testing.
+
+The built-in transport supports `LLM_PROVIDER=openai-compatible`; custom
+providers can implement the public `LLMProvider` protocol. `OPENAI_BASE_URL` is
+the API root, and the provider appends `/chat/completions`. Timeout, retries,
+backoff, and output-token limits are bounded by `ProviderConfig`. Optional
+input/output prices are prices per million tokens; no price is assumed when
+either setting is blank.
+
+Provider usage fields are retained as provider-reported counts. When a provider
+omits counts, the configured estimator uses UTF-8 byte length divided by four
+and labels those counts as estimates. Estimated cost is unavailable unless
+both prices and complete token counts are present. Failed calls without usage
+remain marked unavailable. Cache counters are available to callers, but this
+package does not currently cache model responses.
+
+`build_case_tool_registry()` binds each tool set to one existing evidence
+bundle. Tool schemas reject extra fields, and handlers restrict IDs to that
+bundle; the model cannot supply another case or cutoff. The repository remains
+read-only. `ToolCallingAgent` only handles provider messages and bounded tool
+execution; no hidden reasoning is recorded. Traces are opt-in through
+`TraceWriter` and redact credential-like keys and strings.
