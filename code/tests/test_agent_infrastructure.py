@@ -242,6 +242,7 @@ class AgentInfrastructureTests(unittest.TestCase):
                 "get_spending_and_capacity_limits",
                 "get_ab_comparisons",
                 "get_creative_metadata",
+                "get_video_segment_evidence",
                 "build_evidence_bundle",
                 "reconstruct_metrics",
                 "generate_deterministic_allocations",

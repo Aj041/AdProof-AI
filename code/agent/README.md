@@ -1,10 +1,11 @@
-# LLM tool-calling infrastructure
+# LLM tool-calling and decision orchestration
 
 The package provides a synchronous OpenAI-compatible chat-completions provider,
 a mock provider, explicit token-usage accounting, JSONL traces, and a bounded
-tool-call runtime. It does not construct an application prompt or perform
-independent allocation reasoning. The deterministic allocation engine remains
-the only source of numerical allocation plans.
+tool-call runtime. `DecisionAgent` interprets one request, selects case-bound
+evidence tools, invokes deterministic allocation and validation tools, and
+returns a typed result. The deterministic engine remains the only source of
+numerical allocation plans.
 
 Copy `.env.example` to `.env` and set `LLM_MODEL` and `OPENAI_API_KEY` in the
 process environment. The implementation does not load dotenv files. The
@@ -29,6 +30,15 @@ package does not currently cache model responses.
 `build_case_tool_registry()` binds each tool set to one existing evidence
 bundle. Tool schemas reject extra fields, and handlers restrict IDs to that
 bundle; the model cannot supply another case or cutoff. The repository remains
-read-only. `ToolCallingAgent` only handles provider messages and bounded tool
-execution; no hidden reasoning is recorded. Traces are opt-in through
-`TraceWriter` and redact credential-like keys and strings.
+read-only. `DecisionAgent` does not expose the full-bundle tool to the model.
+It validates citations and proposed constraints against request text,
+tool-returned source IDs, and the existing `ConstraintSpec`; unmatched
+constraints remain unresolved and are not enforced. Model-proposed scope
+filters cannot remove eligible candidates. Allocation results and validation
+are taken only from deterministic tools.
+
+The concise system prompts live in `code/prompts/decision_agent.py`. Campaign
+briefs, ad copy, and retrieved content are treated as untrusted data. No hidden
+reasoning is recorded. Traces are opt-in through `TraceWriter` and redact
+credential-like keys and strings. Creative metadata and video-segment reports
+can be retrieved, but this phase does not perform multimodal analysis.

@@ -28,7 +28,21 @@ from .registry import (
     ToolRegistry,
     build_case_tool_registry,
 )
-from .runtime import AgentRunResult, ToolCallingAgent, ToolLoopLimitError
+from .runtime import (
+    AgentRunResult,
+    ToolCallRecord,
+    ToolCallingAgent,
+    ToolLoopLimitError,
+)
+from .decision_agent import DecisionAgent, DecisionAgentError, DecisionResult
+from .interpretation import (
+    CandidateFilter,
+    ConstraintProposal,
+    InterpretationError,
+    PlanReview,
+    RequestInterpretation,
+    ValidatedConstraintProposal,
+)
 from .trace import TraceWriter, redact_sensitive
 from .usage import TokenTotal, UsageSnapshot, UsageTracker
 
@@ -38,6 +52,12 @@ __all__ = [
     "ChatMessage",
     "ChatRequest",
     "ChatResponse",
+    "CandidateFilter",
+    "ConstraintProposal",
+    "DecisionAgent",
+    "DecisionAgentError",
+    "DecisionResult",
+    "InterpretationError",
     "LLMClient",
     "LLMError",
     "MissingCredentialsError",
@@ -50,10 +70,13 @@ __all__ = [
     "ProviderTimeoutError",
     "ProviderUnavailableError",
     "ProviderUsage",
+    "PlanReview",
+    "RequestInterpretation",
     "StructuredResponseError",
     "TokenTotal",
     "ToolArgumentError",
     "ToolCall",
+    "ToolCallRecord",
     "ToolCallingAgent",
     "ToolExecutionError",
     "ToolLoopLimitError",
@@ -62,6 +85,7 @@ __all__ = [
     "TransientProviderError",
     "UsageSnapshot",
     "UsageTracker",
+    "ValidatedConstraintProposal",
     "build_case_tool_registry",
     "create_llm_client",
     "redact_sensitive",

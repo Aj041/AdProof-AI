@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 from .contracts import ChatMessage, ChatResponse
 from .provider import (
@@ -13,13 +13,24 @@ from .provider import (
     ProviderAttempt,
     StructuredResponseError,
 )
-from .registry import ToolError, ToolRegistry
+from .registry import ToolArgumentError, ToolError, ToolRegistry
 from .trace import TraceWriter
 from .usage import UsageSnapshot
 
 
 class ToolLoopLimitError(LLMError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCallRecord:
+    call_id: str
+    name: str
+    arguments: dict[str, Any]
+    succeeded: bool
+    source_ids: tuple[str, ...] = ()
+    error_type: str | None = None
+    initiated_by: Literal["model", "orchestrator"] = "model"
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +41,8 @@ class AgentRunResult:
     tool_error_count: int
     usage: UsageSnapshot
     structured_response: Any = None
+    tool_calls: tuple[ToolCallRecord, ...] = ()
+    source_ids: tuple[str, ...] = ()
 
 
 class ToolCallingAgent:
@@ -59,20 +72,30 @@ class ToolCallingAgent:
         messages: Sequence[ChatMessage],
         *,
         response_format: dict[str, Any] | None = None,
+        allowed_tool_names: frozenset[str] | None = None,
     ) -> AgentRunResult:
         if registry.case_id != case_id:
             raise ValueError("The tool registry is bound to a different case.")
+        if allowed_tool_names is not None:
+            unknown = allowed_tool_names - {
+                definition.name for definition in registry.definitions
+            }
+            if unknown:
+                raise ValueError(
+                    f"Unknown tool name(s): {', '.join(sorted(unknown))}."
+                )
         conversation = list(messages)
         tool_call_count = 0
         tool_error_count = 0
         retrieved_source_ids: set[str] = set()
+        tool_records: list[ToolCallRecord] = []
         model_identifier = f"{self.client.provider.name}/{self.client.config.model}"
         try:
             for round_index in range(self.max_tool_rounds + 1):
                 response = self.client.complete(
                     case_id,
                     conversation,
-                    tools=registry.provider_tools(),
+                    tools=registry.provider_tools(allowed_tool_names),
                     response_format=response_format,
                     on_attempt=lambda attempt: self._trace_attempt(
                         case_id,
@@ -105,6 +128,7 @@ class ToolCallingAgent:
                         tool_call_count,
                         tool_error_count,
                         retrieved_source_ids,
+                        tool_records,
                         structured,
                     )
                 if round_index >= self.max_tool_rounds:
@@ -118,12 +142,28 @@ class ToolCallingAgent:
                 for tool_call in response.tool_calls:
                     tool_call_count += 1
                     try:
+                        if (
+                            allowed_tool_names is not None
+                            and tool_call.name not in allowed_tool_names
+                        ):
+                            raise ToolArgumentError(
+                                f"Tool {tool_call.name!r} is not available in this run."
+                            )
                         execution = registry.execute(
                             tool_call.name,
                             tool_call.arguments,
                         )
                     except ToolError as error:
                         tool_error_count += 1
+                        tool_records.append(
+                            ToolCallRecord(
+                                call_id=tool_call.call_id,
+                                name=tool_call.name,
+                                arguments={},
+                                succeeded=False,
+                                error_type=type(error).__name__,
+                            )
+                        )
                         safe_error = {
                             "error_type": type(error).__name__,
                             "detail": str(error),
@@ -149,6 +189,15 @@ class ToolCallingAgent:
                         )
                     else:
                         retrieved_source_ids.update(execution.source_ids)
+                        tool_records.append(
+                            ToolCallRecord(
+                                call_id=tool_call.call_id,
+                                name=execution.name,
+                                arguments=execution.arguments,
+                                succeeded=True,
+                                source_ids=execution.source_ids,
+                            )
+                        )
                         self._write_trace(
                             case_id,
                             registry,
@@ -191,6 +240,7 @@ class ToolCallingAgent:
         tool_call_count: int,
         tool_error_count: int,
         source_ids: set[str],
+        tool_records: list[ToolCallRecord],
         structured: Any,
     ) -> AgentRunResult:
         usage = self.client.usage_tracker.snapshot(case_id)
@@ -220,6 +270,8 @@ class ToolCallingAgent:
             tool_error_count=tool_error_count,
             usage=usage,
             structured_response=structured,
+            tool_calls=tuple(tool_records),
+            source_ids=tuple(sorted(source_ids)),
         )
 
     def _trace_attempt(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, Callable, Mapping
 
 from code.engine import (
@@ -80,11 +81,13 @@ class ToolRegistry:
         case_id: str,
         model_identifier: str = "unconfigured",
         decision_summary: Callable[[], dict[str, Any] | None] | None = None,
+        decision_plan: Callable[[], DecisionPlan | None] | None = None,
     ) -> None:
         self.case_id = case_id
         self.model_identifier = model_identifier
         self._definitions: dict[str, ToolDefinition] = {}
         self._decision_summary = decision_summary or (lambda: None)
+        self._decision_plan = decision_plan or (lambda: None)
 
     @property
     def definitions(self) -> tuple[ToolDefinition, ...]:
@@ -114,8 +117,21 @@ class ToolRegistry:
             handler,
         )
 
-    def provider_tools(self) -> tuple[dict[str, Any], ...]:
-        return tuple(definition.provider_schema() for definition in self._definitions.values())
+    def provider_tools(
+        self,
+        allowed_names: frozenset[str] | None = None,
+    ) -> tuple[dict[str, Any], ...]:
+        if allowed_names is not None:
+            unknown = allowed_names - self._definitions.keys()
+            if unknown:
+                raise ValueError(
+                    f"Unknown tool name(s): {', '.join(sorted(unknown))}."
+                )
+        return tuple(
+            definition.provider_schema()
+            for name, definition in self._definitions.items()
+            if allowed_names is None or name in allowed_names
+        )
 
     def validate_arguments(self, name: str, arguments: Any) -> dict[str, Any]:
         definition = self._definitions.get(name)
@@ -164,6 +180,9 @@ class ToolRegistry:
     def decision_summary(self) -> dict[str, Any] | None:
         return self._decision_summary()
 
+    def decision_plan(self) -> DecisionPlan | None:
+        return self._decision_plan()
+
 
 @dataclass(slots=True)
 class _CaseContext:
@@ -211,6 +230,7 @@ def build_case_tool_registry(
         case_id=bundle.request.case_id,
         model_identifier=model_identifier,
         decision_summary=lambda: _decision_summary(context.plan),
+        decision_plan=lambda: context.plan,
     )
     request = bundle.request
 
@@ -344,6 +364,13 @@ def build_case_tool_registry(
         ("ad_id",),
     )
     register(
+        "get_video_segment_evidence",
+        "Retrieve cutoff-visible video segment evidence for deliveries in this case.",
+        {"delivery_ids": {"type": "array", "items": {"type": "string"}}},
+        lambda args: _get_video_segments(context, args["delivery_ids"], request.as_of),
+        ("delivery_ids",),
+    )
+    register(
         "build_evidence_bundle",
         "Return the already-built, point-in-time evidence bundle for this case.",
         {},
@@ -462,6 +489,15 @@ def _no_argument_result(arguments: dict[str, Any], result: Any) -> Any:
 
 def _require_known_deliveries(context: _CaseContext, delivery_ids: list[str]) -> None:
     _require_allowed_ids(delivery_ids, frozenset(context.known_delivery_ids), "delivery")
+
+
+def _get_video_segments(
+    context: _CaseContext,
+    delivery_ids: list[str],
+    as_of: date,
+) -> tuple[Any, ...]:
+    _require_known_deliveries(context, delivery_ids)
+    return context.agent_tools.get_video_segment_evidence(delivery_ids, as_of)
 
 
 def _require_ad(context: _CaseContext, ad_id: str) -> Any:
